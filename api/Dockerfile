@@ -133,7 +133,8 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 # intended reminder.
 ARG UTIL_LINUX_VERSION=2.41.5-0+deb13u1
 
-# Security updates for the glibc and OpenSSL packages in the runtime image.
+# Debian shadow packages: CVE-2026-150246.
+ARG SHADOW_VERSION=1:4.17.5-0+deb13u1
 ARG GLIBC_VERSION=2.41-12+deb13u6
 ARG OPENSSL_VERSION=3.5.10-1~deb13u1
 
@@ -167,6 +168,8 @@ RUN set -eux; \
         libuuid1=${UTIL_LINUX_VERSION} \
         mount=${UTIL_LINUX_VERSION} \
         login=1:4.16.0-2+really${UTIL_LINUX_VERSION} \
+        login.defs=${SHADOW_VERSION} \
+        passwd=${SHADOW_VERSION} \
         libc-bin=${GLIBC_VERSION} \
         libc6=${GLIBC_VERSION} \
         libssl3t64=${OPENSSL_VERSION} \
