@@ -39,7 +39,8 @@ RUN set -eux; \
 ARG UTIL_LINUX_VERSION=2.41.5-0+deb13u1
 # Security fixes not yet included in the pinned base. Keep exact versions;
 # remove these overrides when the base includes the fixes.
-ARG OPENSSL_VERSION=3.5.7-1~deb13u3
+ARG GLIBC_VERSION=2.41-12+deb13u6
+ARG OPENSSL_VERSION=3.5.10-1~deb13u1
 ARG GZIP_VERSION=1.13-1+deb13u1
 ARG PCRE2_VERSION=10.46-1~deb13u3
 ARG SQLITE_VERSION=3.46.1-7+deb13u2
@@ -48,6 +49,10 @@ ARG PERL_VERSION=5.40.1-6+deb13u1
 ARG APT_VERSION=3.0.4
 # zlib: CVE-2026-76844 and CVE-2026-85091. Remove once the base includes the fix.
 ARG ZLIB_VERSION=1:1.3.dfsg+really1.3.1-1+deb13u1
+# Zstandard: CVE-2026-124851. Upgrade both the library and CLI.
+ARG ZSTD_VERSION=1.5.7+dfsg-1+deb13u1
+# Kerberos security fixes, shared by four runtime libraries.
+ARG KRB5_VERSION=1.21.3-5+deb13u2
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends --only-upgrade \
@@ -60,6 +65,10 @@ RUN set -eux; \
         libuuid1=${UTIL_LINUX_VERSION} \
         mount=${UTIL_LINUX_VERSION} \
         login=1:4.16.0-2+really${UTIL_LINUX_VERSION} \
+        libc-bin=${GLIBC_VERSION} \
+        libc-l10n=${GLIBC_VERSION} \
+        libc6=${GLIBC_VERSION} \
+        locales=${GLIBC_VERSION} \
         libssl3t64=${OPENSSL_VERSION} \
         openssl=${OPENSSL_VERSION} \
         openssl-provider-legacy=${OPENSSL_VERSION} \
@@ -72,7 +81,13 @@ RUN set -eux; \
         perl-modules-5.40=${PERL_VERSION} \
         apt=${APT_VERSION} \
         libapt-pkg7.0=${APT_VERSION} \
-        zlib1g=${ZLIB_VERSION}; \
+        zlib1g=${ZLIB_VERSION} \
+        libzstd1=${ZSTD_VERSION} \
+        zstd=${ZSTD_VERSION} \
+        libgssapi-krb5-2=${KRB5_VERSION} \
+        libk5crypto3=${KRB5_VERSION} \
+        libkrb5-3=${KRB5_VERSION} \
+        libkrb5support0=${KRB5_VERSION}; \
     rm -rf /var/lib/apt/lists/*
 
 # docker-entrypoint.sh only ever calls `gosu postgres <cmd...>`. Replace the

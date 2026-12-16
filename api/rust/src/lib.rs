@@ -1943,11 +1943,7 @@ mod tests {
     // supply-chain swap or a non-conformant fips204 trips this test.
     #[test]
     #[cfg_attr(miri, ignore)]
-    // fips204 marks _internal_verify #[deprecated] ("temporary, will be removed"),
-    // but it is the exact ML-DSA.Verify_internal the ACVP internalProjection vectors
-    // target -- the deliberate, documented use below. Scope the allow to this test so
-    // the deprecation warning does not noise up every build (and stays a warning, not
-    // a future -D-warnings break), without blanket-allowing deprecations crate-wide.
+    // fips204 reserves its deprecated internal verification hook for ACVP tests.
     #[allow(deprecated)]
     fn ml_dsa_65_nist_acvp_sigver_kat() {
         let pk =
@@ -1966,7 +1962,7 @@ mod tests {
                 .unwrap();
         // ACVP internalProjection vectors exercise ML-DSA.Verify_internal (the
         // core algorithm, no external ctx/domain wrapper). fips204 exposes it as
-        // _internal_verify -- the same call its own ACVP harness uses. The PKI's
+        // PublicKey::verify_internal -- the same call its own ACVP harness uses. The PKI's
         // external verify (RFC 9881, empty ctx) = internal(M') and is gated by
         // the independent Wycheproof vectors below.
         let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk.as_slice().try_into().unwrap();
@@ -1975,13 +1971,13 @@ mod tests {
         let fsig_arr: [u8; ml_dsa_65::SIG_LEN] = fsig.as_slice().try_into().unwrap();
         // tcId 20 (testPassed=true): a NIST-valid ML-DSA-65 signature MUST verify.
         assert!(
-            ml_dsa_65::_internal_verify(&pk_obj, &pmsg, &psig_arr, &[]),
+            pk_obj.verify_internal(&pmsg, &psig_arr),
             "NIST ACVP ML-DSA-65 valid sigVer rejected -- fips204 non-conformant / swapped",
         );
         // tcId 16 ('too many hints', testPassed=false): MUST be rejected. The
         // invalid sig is full length (3309B), so this hits the real reject logic.
         assert!(
-            !ml_dsa_65::_internal_verify(&pk_obj, &fmsg, &fsig_arr, &[]),
+            !pk_obj.verify_internal(&fmsg, &fsig_arr),
             "NIST ACVP ML-DSA-65 invalid sigVer accepted -- broken reject path",
         );
     }

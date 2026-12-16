@@ -78,15 +78,24 @@ RUN find /usr/share/nginx/html -type f -exec chmod 644 {} + && \
 # The pinned Alpine base includes the libuuid,
 # libexpat, libx11, PCRE2 and TIFF security fixes on amd64 and arm64.
 # curl is required at runtime by the compose healthcheck.
-# Require the Brotli, curl, Expat and libxslt security fixes, including
+# Require the Brotli, curl, Expat, libxml2 and libxslt security fixes, including
 # CVE-2026-111497, CVE-2026-92392, CVE-2026-117610, CVE-2026-118370,
 # CVE-2026-87636 and CVE-2026-9947.
+# libxml2 2.13.9-r5 includes CVE-2026-11979 and the CVE-2026-86138,
+# CVE-2026-86139, CVE-2026-86140, CVE-2026-86142, CVE-2026-86143
+# and CVE-2026-86144 fixes.
 RUN apk add --no-cache \
     'brotli-libs>=1.2.1-r0' \
+    'busybox>=1.37.0-r32' \
+    'busybox-binsh>=1.37.0-r32' \
     'curl>=8.23.0-r0' \
+    'libcrypto3>=3.5.10-r0' \
     'libcurl>=8.23.0-r0' \
     'libexpat>=2.10.0-r0' \
-    'libxslt>=1.1.43-r4'
+    'libssl3>=3.5.10-r0' \
+    'libxml2>=2.13.9-r5' \
+    'libxslt>=1.1.43-r4' \
+    'ssl_client>=1.37.0-r32'
 
 ENV MAX_BODY_API=1m
 ENV MAX_BODY_BACKUP=100m

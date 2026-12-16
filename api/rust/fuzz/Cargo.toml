@@ -35,6 +35,10 @@
 # build has no business pulling in libfuzzer.
 [workspace]
 
+# Cargo reads dependency patches from the workspace root.
+[patch.crates-io]
+crypto_box = { path = "../vendor/crypto_box" }
+
 [package]
 name = "rhorizon_crypto-fuzz"
 version = "0.0.0"

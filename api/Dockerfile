@@ -133,14 +133,9 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 # intended reminder.
 ARG UTIL_LINUX_VERSION=2.41.5-0+deb13u1
 
-# Same pattern, same reason, different source package. CVE-2026-14456 is an
-# unbounded-memory DoS in OpenSSL's QUIC server. Not reachable here -- nothing
-# in this image speaks QUIC -- but the fix is already in the Debian archive
-# while the base image still ships the vulnerable build, so taking it costs
-# nothing and keeps the scan honest about what is actually installed.
-# deb13u3 also fixes CVE-2026-75804 and CVE-2026-84782.
-# DELETE once python:3.12-slim ships >= 3.5.7-1~deb13u3.
-ARG OPENSSL_VERSION=3.5.7-1~deb13u3
+# Security updates for the glibc and OpenSSL packages in the runtime image.
+ARG GLIBC_VERSION=2.41-12+deb13u6
+ARG OPENSSL_VERSION=3.5.10-1~deb13u1
 
 # Debian fixes not yet included in the pinned Python base (September 2026):
 # gzip: CVE-2026-41992; PCRE2: CVE-2026-86145/89161/103111;
@@ -156,6 +151,8 @@ ARG PERL_VERSION=5.40.1-6+deb13u1
 ARG APT_VERSION=3.0.4
 # zlib: CVE-2026-76844 and CVE-2026-85091. Remove once the base includes the fix.
 ARG ZLIB_VERSION=1:1.3.dfsg+really1.3.1-1+deb13u1
+# Zstandard: CVE-2026-124851. Remove once the base includes the fix.
+ARG ZSTD_VERSION=1.5.7+dfsg-1+deb13u1
 
 # Runtime only: libsodium + libldap (no -dev, no gcc)
 RUN set -eux; \
@@ -170,6 +167,8 @@ RUN set -eux; \
         libuuid1=${UTIL_LINUX_VERSION} \
         mount=${UTIL_LINUX_VERSION} \
         login=1:4.16.0-2+really${UTIL_LINUX_VERSION} \
+        libc-bin=${GLIBC_VERSION} \
+        libc6=${GLIBC_VERSION} \
         libssl3t64=${OPENSSL_VERSION} \
         openssl=${OPENSSL_VERSION} \
         openssl-provider-legacy=${OPENSSL_VERSION} \
@@ -179,7 +178,8 @@ RUN set -eux; \
         perl-base=${PERL_VERSION} \
         apt=${APT_VERSION} \
         libapt-pkg7.0=${APT_VERSION} \
-        zlib1g=${ZLIB_VERSION}; \
+        zlib1g=${ZLIB_VERSION} \
+        libzstd1=${ZSTD_VERSION}; \
     apt-get install -y --no-install-recommends libsodium23 libldap2 libsasl2-2; \
     rm -rf /var/lib/apt/lists/*; \
     # Remove tools an attacker could use
