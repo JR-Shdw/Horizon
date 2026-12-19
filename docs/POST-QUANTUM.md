@@ -56,11 +56,14 @@ Go 1.25, rustls with aws-lc-rs.
 | rh-* Rust agent (fetch/inject/watch) | `X25519MLKEM768` via aws-lc-rs rustls | hybrid KEM | verify negotiation against the target |
 | WebAuthn / FIDO2 | ECDSA / EdDSA P-256 | signature | classical (interactive, not harvestable) |
 
-The Rust agent carries plaintext secret values on its hop, so it matters most:
-it builds its Rust `reqwest` HTTP client on the aws-lc-rs rustls provider (ring,
-the previous provider, has no ML-KEM). Proof is at the wire: `tools/pq-verify.sh [host:port]`
-passes only if two independent stacks (OpenSSL 3.5 and aws-lc-rs) both negotiate
-`X25519MLKEM768` against the target.
+The Rust agent uses rustls with aws-lc-rs for its connection to the vault.
+Run `tools/pq-verify.sh host:port` against the TLS endpoint the agent uses.
+For a private CA, set `RH_VAULT_CAFILE` to its PEM file for the check.
+OpenSSL requires TLS 1.3 and the hybrid group. The Rust probe uses the agent's
+normal group preferences and reads the negotiated group from the authenticated
+connection. Both probes must confirm `X25519MLKEM768` on that host and port.
+This checks key exchange on those connections. Certificate signatures and any
+TLS hop behind a reverse proxy need their own assessment.
 
 ## Symmetric vs asymmetric
 
@@ -114,9 +117,14 @@ Requirements, all met by the pinned image: OpenSSL 3.5 or newer (exposes
 TLS 1.3 (the hybrid KEM is a TLS 1.3 group; TLS 1.2 falls back to classical
 ECDHE).
 
-Verify a live endpoint negotiated the PQ group:
+Check both TLS implementations against a vault using a private CA:
 
 ```bash
-openssl s_client -connect HOST:8443 -tls1_3 -groups X25519MLKEM768 </dev/null 2>/dev/null \
-  | grep -i 'Negotiated TLS1.3 group'
+RH_VAULT_CAFILE=ca.pem tools/pq-verify.sh vault.example:8443
 ```
+
+## Migration priorities
+
+1. **Agent transport.** Verify every TLS termination point used by agents. The next enforcement step is an opt-in policy that rejects plaintext and classical-only handshakes before sending credentials. Test older clients and private CAs before enabling it.
+2. **HA rekey envelopes.** These use a dedicated X25519 recipient key. Version the envelope and test a rolling upgrade with mixed-version nodes before changing the recipient algorithm. A TLS test does not cover stored envelopes.
+3. **Audit evidence.** New audit entries normally use Ed25519. Design a versioned signature format using the existing ML-DSA-65 capability, with verification of historical Ed25519 and legacy HMAC entries across key rotation, backup and restore. Measure storage and verification cost before rollout.

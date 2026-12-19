@@ -56,12 +56,15 @@ Go 1.25, rustls avec aws-lc-rs.
 | Agent Rust rh-* (fetch/inject/watch) | `X25519MLKEM768` via aws-lc-rs rustls | KEM hybride | vérifier la négociation contre la cible |
 | WebAuthn / FIDO2 | ECDSA / EdDSA P-256 | signature | classique (interactif, non harvestable) |
 
-L'agent Rust porte des valeurs de secrets en clair sur son hop, c'est donc le
-plus critique : il construit son client HTTP Rust `reqwest` sur le provider
-rustls aws-lc-rs (ring, le provider précédent, n'a pas ML-KEM). La preuve est au
-fil : `tools/pq-verify.sh [host:port]` passe seulement si deux stacks
-indépendantes (OpenSSL 3.5 et aws-lc-rs) négocient toutes deux `X25519MLKEM768`
-contre la cible.
+L’agent Rust utilise rustls avec aws-lc-rs pour sa connexion au coffre.
+Lancer `tools/pq-verify.sh hôte:port` sur le point d’entrée TLS utilisé par
+l’agent. Pour une autorité privée, définir `RH_VAULT_CAFILE` avec le chemin
+de son fichier PEM pour le contrôle. OpenSSL exige TLS 1.3 et le groupe hybride.
+La sonde Rust utilise les préférences de l’agent et lit le groupe négocié sur
+la connexion authentifiée. Les deux sondes doivent confirmer `X25519MLKEM768`
+sur cet hôte et ce port. Le contrôle porte sur l’échange de clés de ces deux
+connexions. Les signatures des certificats et toute liaison TLS derrière un
+reverse proxy demandent une vérification distincte.
 
 ## Symétrique vs asymétrique
 
@@ -95,9 +98,14 @@ Prérequis, tous tenus par l'image épinglée : OpenSSL 3.5 ou plus récent (exp
 ancien) et TLS 1.3 (le KEM hybride est un groupe TLS 1.3 ; TLS 1.2 retombe sur
 l'ECDHE classique).
 
-Vérifier qu'un endpoint live a négocié le groupe PQ :
+Vérifier les deux implémentations TLS sur un coffre utilisant une autorité privée :
 
 ```bash
-openssl s_client -connect HOST:8443 -tls1_3 -groups X25519MLKEM768 </dev/null 2>/dev/null \
-  | grep -i 'Negotiated TLS1.3 group'
+RH_VAULT_CAFILE=ca.pem tools/pq-verify.sh vault.example:8443
 ```
+
+## Priorités de migration
+
+1. **Transport de l’agent.** Vérifier chaque terminaison TLS empruntée par les agents. La prochaine étape est un mode optionnel qui refuse HTTP en clair et les négociations exclusivement classiques avant l’envoi des identifiants. Tester les anciens clients et les autorités privées avant son activation.
+2. **Enveloppes de rotation des clés HA.** Elles utilisent une clé X25519 dédiée au destinataire. Versionner le format et tester une mise à niveau progressive avec des nœuds de versions différentes avant de changer d’algorithme. Le test TLS ne couvre pas les enveloppes stockées.
+3. **Preuves d’audit.** Les nouvelles entrées utilisent normalement Ed25519. Prévoir un format de signature versionné utilisant la capacité ML-DSA-65 existante et tester la vérification des anciennes entrées Ed25519 et HMAC après rotation, sauvegarde et restauration. Mesurer le coût en stockage et en temps de vérification avant le déploiement.

@@ -35,20 +35,29 @@ use zeroize::Zeroize;
 /// the Mozilla webpki roots -- same trust anchor as the previous reqwest
 /// default, just a different KEM. 10 s timeout, shared by all binaries.
 pub fn build_client() -> Result<http::HttpClient, Box<dyn std::error::Error>> {
+    Ok(http::HttpClient::new(
+        vault_tls_config(std::iter::empty())?,
+        std::time::Duration::from_secs(10),
+    ))
+}
+
+/// Shared by the agent and its wire-level diagnostic so they offer the same
+/// protocol versions, key exchange groups and ALPN to a vault endpoint.
+pub fn vault_tls_config(
+    extra_roots: impl IntoIterator<Item = rustls::pki_types::CertificateDer<'static>>,
+) -> Result<rustls::ClientConfig, rustls::Error> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+    for cert in extra_roots {
+        roots.add(cert)?;
+    }
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    // The TLS config above is unchanged; only the HTTP layer on top of it moved
-    // off reqwest, which was dragging hyper, h2, tokio, url and idna's whole
-    // ICU stack into a binary that talks to one fixed endpoint.
-    Ok(http::HttpClient::new(
-        tls,
-        std::time::Duration::from_secs(10),
-    ))
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
 }
 
 /// SecureToken wraps the bearer token in a mlock'd heap buffer that
