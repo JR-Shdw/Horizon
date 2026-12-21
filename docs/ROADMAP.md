@@ -160,4 +160,4 @@ Placeholder for post-launch priorities -- to be filled from early-adopter feedba
 | aarch64 Linux | Validated on Raspberry Pi 4 hardware | Keep the hardware lane in release validation |
 | FreeBSD / OpenBSD | Test suite validated in VM | Keep in the BSD VM matrix |
 | macOS native (Apple Silicon) | CI-gated on `macos-latest` | Keep `macos-native.yml` in the release lane |
-| macOS native (Intel) | Unmeasured | Needs a self-hosted x86_64 runner or a real Mac: no free `macos-13` image remains |
+| macOS native (Intel) | Unmeasured | Validate the native installer on Intel. The existing Intel job builds the standalone agent. |

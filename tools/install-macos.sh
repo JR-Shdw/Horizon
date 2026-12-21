@@ -8,9 +8,8 @@
 # Validated on Apple Silicon: .github/workflows/macos-native.yml runs this
 # end-to-end on GitHub-hosted macos-latest (Homebrew deps -> PostgreSQL -> venv
 # -> Rust extension -> LaunchAgent -> unseal) and asserts the vault serves and
-# unseals. Intel is NOT covered -- GitHub retired the macos-13 image and there
-# is no free x86_64 darwin runner, so that arch is unverified rather than
-# known-broken.
+# unseals. The standalone agent also has an Intel build. The native installer
+# is currently tested on Apple Silicon only.
 #
 # --mode user is the only mode implemented; system mode is documented as intent.
 # --dry-run previews everything without touching the machine.

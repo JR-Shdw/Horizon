@@ -10,11 +10,8 @@
 # This covers what that one does not: api/rust (the rhorizon_crypto wheel the
 # API imports) and tools/install-macos.sh end to end.
 #
-# Apple Silicon only (macos-latest). Intel is NOT covered: GitHub retired the
-# macos-13 image, and a job pinned to it now queues forever rather than failing
-# -- measured here at 123 minutes with no start, which also means the run never
-# reaches a conclusion. There is no free Intel macOS runner to move to, so
-# x86_64 darwin would need a self-hosted runner or a real Mac.
+# The native installer is exercised on Apple Silicon. agent-macos.yml
+# builds the standalone binaries for both Apple Silicon and Intel.
 #
 # No cross-compilation: libsodium and the PyO3 build resolve against the host
 # SDK.
@@ -106,21 +103,21 @@ jobs:
           # Round-trip rather than smoke: an extension that loads but computes
           # wrongly on a different arch is worse than one that fails to load.
           python - <<'PY'
-          import os, rhorizon_crypto as rc
-          fn = {n for n in dir(rc) if not n.startswith('_')}
-          print("exported:", sorted(fn))
-          key, pt = os.urandom(32), b"macos round-trip"
-          for enc, dec in (("encrypt", "decrypt"),
-                           ("aead_encrypt", "aead_decrypt"),
-                           ("xchacha20poly1305_encrypt", "xchacha20poly1305_decrypt")):
-              if enc in fn and dec in fn:
-                  ct = getattr(rc, enc)(key, pt)
-                  out = getattr(rc, dec)(key, ct)
-                  assert out == pt, f"{enc}/{dec} round-trip mismatch"
-                  print(f"OK {enc}/{dec} round-trip")
-                  break
-          else:
-              print("NOTE: no recognised AEAD pair exported; import-only check")
+          import os
+          from rhorizon_crypto import WrapKey
+
+          wrap = WrapKey()
+          parent = wrap.encrypt(os.urandom(32))
+          value = b"macOS storage round-trip"
+          for version in (1, 2, 3, 4):
+              dek, dek_nonce, ciphertext, nonce = wrap.chained_secret_encrypt(
+                  parent, value, b"dek:ci", b"secret:ci", version
+              )
+              clear = wrap.chained_secret_decrypt(
+                  parent, dek, dek_nonce, b"dek:ci", ciphertext, nonce, b"secret:ci"
+              )
+              assert clear == value, f"storage profile {version} failed"
+              print(f"OK storage profile {version}")
           PY
 
       - name: Upload the wheel

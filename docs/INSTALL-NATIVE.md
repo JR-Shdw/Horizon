@@ -21,7 +21,7 @@ Self-hosted secrets vault
 > | OpenBSD 7.4+ | validated | The universal system service intentionally remains root-run: the stock `daemon` class was measured at 87381 KiB, below the 622592 KiB home-tier memlock budget. `install-openbsd.sh` builds CPython against the OpenSSL port |
 > | NetBSD 10+ | validated | `tools/drivers/netbsd.sh`; golden image built with anita. Only OS whose pkgsrc binary repo is unsigned upstream - pinned versions + HTTPS are the mitigation |
 > | macOS (Apple Silicon) | validated | `tools/install-macos.sh --mode user`. Green end-to-end on GitHub-hosted `macos-latest` (`.github/workflows/macos-native.yml`): Homebrew deps, PostgreSQL, venv, Rust extension, LaunchAgent, unseal. User mode only |
-> | macOS (Intel) | untested | No free runner: GitHub retired the `macos-13` image, so x86_64 darwin is unverified rather than known-broken |
+> | macOS (Intel) | untested | The installer CI runs on Apple Silicon. The Intel job builds the standalone agent. |
 > | aarch64 Linux stack | validated | Raspberry Pi 4 |
 > | AIX / Solaris | not supported | POWER/SPARC + IBM/Oracle proprietary, out of project scope |
 >

@@ -20,7 +20,7 @@ Self-hosted secrets vault
 > | FreeBSD 14+ | validée | Le service rc.d relève le budget memlock, puis un lanceur détenu par root exécute directement `setgid`/`setuid` avant l'API. Cela évite `daemon -u`, qui recharge la classe de login et réinitialiserait la limite |
 > | OpenBSD 7.4+ | validée | Le service système universel reste volontairement root : la classe `daemon` standard a été mesurée à 87381 Kio, sous les 622592 Kio du tier home |
 > | macOS Apple Silicon | validée | `tools/install-macos.sh --mode user`, testé bout en bout sur le runner GitHub `macos-latest` ; le mode système n'est pas implémenté |
-> | macOS Intel | non testée | Aucun runner gratuit disponible ; le chemin Darwin x86_64 reste non vérifié |
+> | macOS Intel | non testée | La CI teste l’installation sur Apple Silicon. Le job Intel compile l’agent autonome. |
 > | stack Linux aarch64 | validée | Raspberry Pi 4 |
 > | AIX / Solaris | non supporté | POWER/SPARC + IBM/Oracle proprio, hors scope |
 >

@@ -27,7 +27,7 @@ par-OS utilisée pour réévaluer le support vit dans
 | NetBSD 10.x | Testé | suite complète verte sur une VM 10.1 (golden construite par anita) ; `tools/install-netbsd.sh` |
 | Windows (WSL2) | Supporté | via le conteneur Linux ou le chemin natif sous WSL2 |
 | macOS (Apple Silicon) | Testé | `tools/install-macos.sh --mode user` tourne vert de bout en bout sur le `macos-latest` hébergé par GitHub (`.github/workflows/macos-native.yml`) : dépendances Homebrew, PostgreSQL, venv, wheel de l'extension Rust (construite, importée, AEAD round-trippé), LaunchAgent, premier descellement. Mode utilisateur uniquement |
-| macOS (Intel) | Non testé | Pas connu comme cassé, mais non mesuré : GitHub a retiré l'image `macos-13` et il n'existe pas de runner darwin x86_64 gratuit pour la remplacer |
+| macOS (Intel) | Non testé | La CI teste l’installation native sur Apple Silicon. Le job Intel compile l’agent autonome. |
 | Stack Linux aarch64 | Validé | matériel Raspberry Pi 4 ; stack complète : PostgreSQL 18 + API + crypto Rust + frontend |
 | Agent arm64 (rh-fetch/inject/watch) | Vérifié (émulé) | Se construit pour arm64 (y compris sous QEMU) via les bindings pré-générées d'aws-lc-sys (`aws-lc-rs` sans `bindgen`, donc pas de panique libclang). TLS post-quantique (X25519MLKEM768) préservé, vérifié sur le fil par `tools/pq-verify.sh` (OpenSSL 3.5 et aws-lc-rs le négocient tous les deux). Construit en multi-arch dans la CI (`build.yml`). |
 

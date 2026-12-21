@@ -85,6 +85,7 @@ These paths are served at the API root, without the `/api/v1/vault` prefix.
 | GET | `/secrets/namespaces` | secrets:r | List distinct namespaces with counts |
 | DELETE | `/secrets/namespaces/{namespace}` | admin:w + 2FA | Delete all secrets in one unprotected namespace |
 | POST | `/secrets/rotate-all` | admin:w | Re-encrypt every secret under fresh DEKs |
+| POST | `/secrets/migrate-storage` | admin:w | Migrate one batch of current and historical KV values. Supply `target_suite` matching the active storage policy and optional `limit` (1–100, default 25). Repeat until `has_more` is false. [Migration procedure](../howto/upgrade.md#migrate-stored-secrets) |
 
 ## Tokens
 
