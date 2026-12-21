@@ -39,8 +39,27 @@ Deux contraintes encadrent l'évaluation :
 Le chiffrement stocké ne dépend pas d'un handshake à clé publique enregistré :
 il utilise AES-256 / XChaCha20 sous une clé dérivée du mot de passe, et les
 sauvegardes age utilisent le destinataire scrypt-passphrase plutôt qu'un
-destinataire X25519. L'authenticité d'audit utilise actuellement Ed25519, avec
-HMAC-SHA512 pour les lignes legacy/fallback ; Ed25519 n'est pas post-quantique.
+destinataire X25519. Les journaux principal et MCP disposent d’une politique de signature par ligne.
+
+### Changer la signature des journaux
+
+Mettre à niveau tous les lecteurs, API et processus de garde des clés avant
+d’activer `RH_AUDIT_SIGNATURE_ALGORITHM=ml-dsa-65` sur chaque instance API
+(Helm : `api.auditSignatureAlgorithm`). En mode `auto`, valeur par défaut,
+l’API préfère Ed25519 et peut utiliser HMAC-SHA512. En mode `ml-dsa-65` ou
+`ed25519`, l’écriture d’une entrée signée échoue si le signataire exigé est
+indisponible. Les événements émis coffre scellé gardent le marquage `unsigned`.
+
+La garde Rust dérive la clé ML-DSA-65 de la graine d’identité d’audit
+existante avec HKDF-SHA512 et un domaine propre. Chaque ligne enregistre son
+algorithme et l’empreinte de sa clé publique. Après un changement de politique,
+vérifier les deux chaînes avec `/api/v1/vault/audit/verify` et
+`/api/v1/vault/audit/mcp/verify`. Conserver les clés publiques historiques
+de `vault_audit_signer_certs` avec les journaux lors des restaurations SQL.
+Revenir à `auto` change les prochaines écritures. Les lecteurs doivent
+toujours comprendre les lignes ML-DSA-65 déjà émises. Une signature occupe
+6 618 caractères hexadécimaux, contre 128 pour Ed25519. Les checkpoints
+Merkle enregistrés comme lignes du journal principal suivent cette politique.
 
 ## Primitives clients et périmètre (actuel)
 
@@ -51,10 +70,11 @@ Go 1.25, rustls avec aws-lc-rs.
 |---|---|---|---|
 | TLS UI / client (nginx) | TLS 1.3 `X25519MLKEM768` préféré | KEM hybride avec fallback classique | résistant seulement si le groupe hybride est négocié |
 | PG vers API (asyncpg) | TLS 1.3 `ssl_groups=X25519MLKEM768:...` (PG 18 + OpenSSL 3.5) | KEM hybride avec fallback classique | résistant seulement si le groupe hybride est négocié |
-| HA inter-nœud (mTLS cluster) | KEM hybride via nginx + cert client ECDSA | KEM hybride, signature classique | échange résistant si la négociation hybride aboutit |
+| HA inter-nœuds | mTLS avec certificats Ed25519 ou ML-DSA-65 | identité du cluster | choix de la CA indépendant du groupe TLS |
+| Rotation HA | X25519 ou X25519 + ML-KEM-768 | enveloppe par destinataire | mode hybride sur activation |
 | Connecteurs Go (providers terraform / ESO) | `X25519MLKEM768` par défaut (Go 1.25) | KEM hybride | vérifier la négociation contre la cible |
 | Agent Rust rh-* (fetch/inject/watch) | `X25519MLKEM768` via aws-lc-rs rustls | KEM hybride | vérifier la négociation contre la cible |
-| WebAuthn / FIDO2 | ECDSA / EdDSA P-256 | signature | classique (interactif, non harvestable) |
+| WebAuthn / FIDO2 | ES256 ou RS256 à l’enrôlement | signature | classique (interactif, non harvestable) |
 
 L’agent Rust utilise rustls avec aws-lc-rs pour sa connexion au coffre.
 Lancer `tools/pq-verify.sh hôte:port` sur le point d’entrée TLS utilisé par
@@ -72,12 +92,10 @@ reverse proxy demandent une vérification distincte.
 |---|---|---|---|
 | Symétrique | données au repos, auth, KDF | AES-256-GCM, XChaCha20, HMAC-SHA512, Argon2id | clés 256 bits : marge Grover estimée à 128 bits |
 | KEM (échange de clés) | handshakes TLS | `X25519MLKEM768` (ML-KEM-768 hybride, FIPS 203) | résistant au quantique lorsqu'il est négocié |
-| Signature | certs TLS, WebAuthn | ECDSA / EdDSA P-256 | classique, mais auth uniquement (MITM live, non harvestable) |
+| Signature | certificats du cluster, WebAuthn | Ed25519 ou ML-DSA-65 pour le cluster, ES256 ou RS256 pour WebAuthn | selon la politique de chaque service |
 | Partage de secret | failover HA | Shamir GF(256) | sûreté informationnelle sous ses hypothèses de partage |
 
-Seul le **KEM** protège contre le harvest-now-decrypt-later. Une signature
-classique n'affecte que la forge MITM live, qui demande un ordinateur quantique
-au moment du handshake ; une signature PQ (ML-DSA) là serait cosmétique.
+Le groupe TLS négocié assure la confidentialité de la session. Le certificat authentifie le pair. Horizon configure ces deux mécanismes séparément.
 
 ## Configuration et vérification
 
@@ -107,5 +125,6 @@ RH_VAULT_CAFILE=ca.pem tools/pq-verify.sh vault.example:8443
 ## Priorités de migration
 
 1. **Transport de l’agent.** Vérifier chaque terminaison TLS empruntée par les agents. La prochaine étape est un mode optionnel qui refuse HTTP en clair et les négociations exclusivement classiques avant l’envoi des identifiants. Tester les anciens clients et les autorités privées avant son activation.
-2. **Enveloppes de rotation des clés HA.** Elles utilisent une clé X25519 dédiée au destinataire. Versionner le format et tester une mise à niveau progressive avec des nœuds de versions différentes avant de changer d’algorithme. Le test TLS ne couvre pas les enveloppes stockées.
-3. **Preuves d’audit.** Les nouvelles entrées utilisent normalement Ed25519. Prévoir un format de signature versionné utilisant la capacité ML-DSA-65 existante et tester la vérification des anciennes entrées Ed25519 et HMAC après rotation, sauvegarde et restauration. Mesurer le coût en stockage et en temps de vérification avant le déploiement.
+2. **Enveloppes de rotation HA.** Mettre tous les nœuds à jour avec la politique `x25519`, puis vérifier que chaque nœud a publié sa clé hybride signée. Activer `RH_CLUSTER_REKEY_ALGORITHM=x25519-ml-kem-768` partout avant la prochaine rotation. Ce mode refuse les enveloppes v1. [Procédure et requête de contrôle](../docs/howto/high-availability.md#cluster-cryptographic-policy)
+3. **Preuves d’audit.** La politique des lignes s’applique aussi aux nouvelles ancres et aux manifestes d’export. En mode `ml-dsa-65`, ils utilisent le format v2. Les modes `auto` et `ed25519` produisent ces preuves en Ed25519 v1. Distribuer le CLI compatible et l’empreinte ML-DSA-65 par un canal de confiance avant la bascule. Coffre ouvert, lancer une vérification complète et contrôler que `verification_anchor.sig_alg` vaut `ml-dsa-65`. Conserver l’empreinte Ed25519 pour contrôler les anciens exports.
+4. **Certificats mTLS.** Valider en préproduction les clients et proxys avec ML-DSA-65, puis définir `RH_CLUSTER_CA_ALGORITHM=ml-dsa-65` partout. Sur un cluster existant, lancer `rhorizon cluster rotate-ca`, distribuer la nouvelle CA aux magasins de confiance externes et contrôler le renouvellement des certificats client et serveur avec `rhorizon cluster preflight`. Les utilisateurs du coffre conservent leurs identifiants. WebAuthn garde sa propre politique.

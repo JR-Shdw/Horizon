@@ -117,6 +117,12 @@ spec:
               value: {{ .Values.api.custodianWorkers | quote }}
             - name: RH_MAX_CONCURRENT_REQUESTS
               value: {{ .Values.api.maxConcurrentRequests | quote }}
+            - name: RH_AUDIT_SIGNATURE_ALGORITHM
+              value: {{ .Values.api.auditSignatureAlgorithm | quote }}
+            - name: RH_CLUSTER_CA_ALGORITHM
+              value: {{ .Values.api.clusterCaAlgorithm | quote }}
+            - name: RH_CLUSTER_REKEY_ALGORITHM
+              value: {{ .Values.api.clusterRekeyAlgorithm | quote }}
             - name: RH_MEMORY_LOCK_MODE
               value: {{ .Values.api.memoryLockMode | quote }}
             - name: RH_SWAP_PROTECTION

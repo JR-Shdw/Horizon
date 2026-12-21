@@ -27,7 +27,7 @@ flowchart TD
     dekkey --> edek
     token["token"] -->|"5. HMAC-SHA512(hmac_key, token); direct lookup by hash, no scan, no timing leak"| th["token_hash"]
     hmac --> th
-    dekkey --> asig["Ed25519 AuditSigner (seed wrapped under dek_key)"]
+    dekkey --> asig["Rust audit signer (identity seed wrapped under dek_key)"]
     asig --> chain["signs the audit chain (primary, public-verifiable)"]
     auditkey --> chainh["audit chain HMAC (fallback + legacy-row verify)"]
     hawrap --> hapw["wraps cluster ha_password (at rest)"]
@@ -53,7 +53,14 @@ rides the Shamir bundle so a failover reconstruction keeps the CA usable.
 `POST /admin/rotate-dek-key` cheap: bumping the version derives a fresh
 `dek_key` from the same master key without touching the master password.
 
-**Audit chain signing** - the tamper-evident audit chain is signed with an
+**Audit signing policy.** Operators can select Ed25519 or ML-DSA-65 for audit
+rows, verification anchors and export manifests. The protected audit identity
+provides an algorithm-specific ML-DSA-65 key. PKI algorithms are selected per
+CA. Cluster mTLS offers Ed25519 or ML-DSA-65. Stored HA rotation envelopes
+offer X25519 or hybrid X25519 + ML-KEM-768. Operators roll out these settings
+independently of TLS group negotiation. [HA rollout](../howto/high-availability.md#cluster-cryptographic-policy) [Audit signing policy](audit.md#audit-signing-policy)
+
+**Default audit chain signing** - the tamper-evident audit chain is signed with an
 **Ed25519** signature by default: the 32-byte seed lives in `vault_config`,
 decrypted under `dek_key` at unseal and held only in a Rust `AuditSigner`
 (mlock'd, zeroize-on-drop); followers delegate signing to the master via RPC.
@@ -101,7 +108,7 @@ guessed tokens.
 | DEK (per-secret) | encrypted in `vault_dek` table | until targeted or explicit bulk secret rotation |
 | Secret ciphertext | `vault_secrets.ciphertext` (PG) | until DELETE |
 | `prev_hmac_key` | encrypted in `vault_config` (lazy migration) | 15 days max after master rotation |
-| HA rekey X25519 private key | ciphertext under the process `WrapKey`; plaintext used only in Rust | current unseal lifetime |
+| HA rekey X25519 private key and hybrid recipient seed | ciphertext under the process `WrapKey`; plaintext used only in Rust | current unseal lifetime |
 | Token plaintext | shown ONCE in API response | seconds |
 | Token hash | `vault_tokens.token_hash` (PG) | until revoke / expire |
 

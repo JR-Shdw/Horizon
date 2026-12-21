@@ -135,8 +135,11 @@ the memory-protection model.
 | Container | [`DEPLOYMENT.md` section 10](DEPLOYMENT.md#10-updates) - pull the new images and recreate |
 | Native | [`INSTALL-NATIVE.md` section 10](INSTALL-NATIVE.md#10-upgrade-procedure) - re-run the installer over the existing install |
 
-Both keep your data: the database, the audit log and the master password are
-untouched. The vault comes back **sealed**, as it does after any restart.
+Both paths update the existing database in place and preserve the audit log
+and master password. On a standalone vault, keep the default policies and use
+your usual unseal procedure if needed after restart. See the [crypto-agility
+upgrade guide](docs/howto/upgrade.md) for the PostgreSQL backup, post-upgrade
+checks and compatibility limits when enabling the optional algorithms.
 
 ## Uninstall
 

@@ -53,6 +53,9 @@ Any setting `foo_bar` is set as `RH_FOO_BAR`.
 | `RH_SOFT_DELETE_RETENTION_DAYS` | `7` | Soft-mode reaper window |
 | `RH_PROTECTED_DELETE_RETENTION_DAYS` | `365` | Protected-mode reaper window (0 = never) |
 | `RH_AUDIT_DIR` | `/var/log/rhorizon` | JSONL audit files |
+| `RH_CLUSTER_CA_ALGORITHM` | `ed25519` | CA and leaf signature algorithm on cluster initialization or explicit CA rotation. Accepts `ed25519` or `ml-dsa-65`. |
+| `RH_CLUSTER_REKEY_ALGORITHM` | `x25519` | HA rotation recipient policy. Accepts `x25519` or `x25519-ml-kem-768`. [Cluster rollout](../howto/high-availability.md#cluster-cryptographic-policy) |
+| `RH_AUDIT_SIGNATURE_ALGORITHM` | `auto` | Signing policy for audit rows, verification anchors and export manifests. Accepts `auto`, `ed25519` or `ml-dsa-65`. [Rollout and compatibility](../concepts/audit.md#audit-signing-policy) |
 | `RH_AUDIT_RETENTION_DAYS` | `365` | Min before delete (range 365-3650) |
 | `RH_AUDIT_DB_RETENTION_DAYS` | `30` | Database window for the audit chain and checkpointed audit-lite rows; older prefixes are dropped only after their sealed archives verify |
 | `RH_AUDIT_DB_PRUNE_ENABLED` | `true` | Archive, seal and prune audit database prefixes after the database retention window |

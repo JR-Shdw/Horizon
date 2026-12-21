@@ -361,7 +361,11 @@ async def test_rotate_ca_audit_row_emitted(_fresh_cluster, client, admin_token):
 
 
 @pytest.mark.asyncio
-async def test_mtls_accepts_prev_signed_cert_during_grace(_fresh_cluster):
+@pytest.mark.parametrize("algorithm", ["ed25519", "ml-dsa-65"])
+async def test_mtls_accepts_prev_signed_cert_during_grace(
+    _fresh_cluster, monkeypatch, algorithm
+):
+    monkeypatch.setattr(settings, "cluster_ca_algorithm", algorithm)
     # Sign a node cert under the CURRENT CA, then rotate -- the cert
     # is now signed under what becomes the prev CA. The dual-verify
     # pipeline must accept it during the grace window.
@@ -380,19 +384,25 @@ async def test_mtls_accepts_prev_signed_cert_during_grace(_fresh_cluster):
 
 
 @pytest.mark.asyncio
-async def test_mtls_accepts_new_signed_cert_during_grace(_fresh_cluster):
+@pytest.mark.parametrize("algorithm", ["ed25519", "ml-dsa-65"])
+async def test_mtls_accepts_new_signed_cert_during_grace(
+    _fresh_cluster, monkeypatch, algorithm
+):
+    monkeypatch.setattr(settings, "cluster_ca_algorithm", algorithm)
     # After rotation, a cert signed under the NEW CA still authenticates.
     async with async_session() as db:
         await cluster_ca.rotate_cluster_ca(db)
         await db.commit()
     node_uuid = str(_uuid.uuid4())
-    new_cert_pem, _ = await _sign_node_cert(node_uuid)
+    new_cert_pem, key_pem = await _sign_node_cert(node_uuid)
     await _insert_member(node_uuid, new_cert_pem)
 
     req = _StubRequest({"X-Client-Cert": _x_client_cert_header(new_cert_pem)})
     async with async_session() as db:
         identity = await cluster_mtls.authenticate(req, db)
     assert identity.node_uuid == node_uuid
+    proof = cluster_mtls.build_possession_proof(new_cert_pem, key_pem)
+    cluster_mtls.verify_possession_proof(proof, identity)
 
 
 @pytest.mark.asyncio
@@ -673,3 +683,41 @@ async def test_rewrap_for_master_rotation_re_encrypts_under_new_key():
                 {"k": _cluster_ca._CONFIG_KEY_KEY},
             )
             await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_rotate_ca_and_refresh_across_algorithms(
+    _fresh_cluster, client, admin_token, monkeypatch
+):
+    """Use the old credential for the first renewal, then use the new one."""
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+
+    node = str(_uuid.uuid4())
+    cert, key = await _sign_node_cert(node)
+    await _insert_member(node, cert)
+    monkeypatch.setattr(settings, "cluster_ca_algorithm", "ml-dsa-65")
+    rotated = await client.post(
+        "/api/v1/vault/cluster/rotate-ca",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert rotated.status_code == 200
+    async with async_session() as db:
+        ca = await cluster_ca.load_cluster_ca_cert(db)
+    assert cluster_ca.compute_fingerprint(ca) == rotated.json()["new_fingerprint"]
+    assert isinstance(cluster_ca.parse_cert(ca).public_key(), MLDSA65PublicKey)
+    for _ in range(2):
+        response = await client.post(
+            "/api/v1/vault/cluster/refresh-cert",
+            headers={
+                "X-Client-Cert": _x_client_cert_header(cert),
+                "X-Cluster-Proof": cluster_mtls.build_possession_proof(cert, key),
+            },
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        cert, key = body["node_cert_pem"].encode(), body["node_cert_key_pem"].encode()
+        for leaf in (cert, body["server_cert_pem"].encode()):
+            assert cluster_ca.verify_signed_by_ca(leaf, ca)
+            assert isinstance(
+                cluster_ca.parse_cert(leaf).public_key(), MLDSA65PublicKey
+            )

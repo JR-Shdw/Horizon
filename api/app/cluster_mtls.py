@@ -55,11 +55,6 @@ from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -220,22 +215,8 @@ def parse_x_client_cert(header_value: str) -> x509.Certificate:
 
 
 def _verify_signature(client_cert: x509.Certificate, ca_cert: x509.Certificate) -> None:
-    """Verify ``client_cert.signature`` against ``ca_cert.public_key``.
-
-    Ed25519 path : the cluster CA mints Ed25519 keys exclusively
-    (cf :func:`cluster_ca.mint_cluster_ca`). The verify call takes
-    raw signature bytes + raw signed bytes ; the algorithm parameter
-    is unused for Ed25519 (cryptography library quirk -- mirrors what
-    :func:`cluster_ca.sign_node_cert` does on the signing side).
-    """
-    ca_pub = ca_cert.public_key()
-    try:
-        ca_pub.verify(
-            client_cert.signature,
-            client_cert.tbs_certificate_bytes,
-        )
-    except InvalidSignature as exc:
-        raise MtlsBadSignatureError() from exc
+    if not cluster_ca.verify_cluster_certificate(client_cert, ca_cert):
+        raise MtlsBadSignatureError()
 
 
 def _verify_signature_dual(
@@ -411,9 +392,7 @@ def _proof_message(node_uuid: str, fingerprint: str, timestamp: int) -> bytes:
 def build_possession_proof(cert_pem: bytes, key_pem: bytes) -> str:
     """Sign the X-Cluster-Proof value with the node's private key."""
     cert = x509.load_pem_x509_certificate(cert_pem)
-    key = load_pem_private_key(key_pem, password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ValueError("cluster node key must be Ed25519")
+    key = cluster_ca.parse_key(key_pem)
     timestamp = int(time.time())
     fingerprint = cluster_ca.compute_fingerprint(
         cert.public_bytes(serialization_encoding())
@@ -426,7 +405,7 @@ def verify_possession_proof(
     header: str | None, identity: ClusterMemberIdentity
 ) -> None:
     """Prove the caller holds the key: the certificate alone is public."""
-    if not header or not isinstance(identity.public_key, Ed25519PublicKey):
+    if not header or not isinstance(identity.public_key, cluster_ca.ClusterPublicKey):
         raise MtlsProofError()
     raw_time, _, raw_signature = header.partition(".")
     try:

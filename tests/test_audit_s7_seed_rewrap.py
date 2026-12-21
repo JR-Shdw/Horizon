@@ -84,6 +84,7 @@ async def test_seed_reloads_after_password_rotation(
     r = await client.post("/api/v1/vault/unseal", json={"password": master_password})
     assert r.status_code == 200
     assert vault.has_audit_identity
+    pq_pub_before = await vault.audit_mldsa65()
     pub_before = vault.audit_identity_pub
     new_pw = "s7-rotate-pw-abc"
     try:
@@ -97,6 +98,7 @@ async def test_seed_reloads_after_password_rotation(
             loaded = await load_audit_identity_into_ram(db)
         assert loaded is True
         assert vault.audit_identity_pub == pub_before
+        assert await vault.audit_mldsa65() == pq_pub_before
 
         # The reloaded signer still produces verifiable chained signatures.
         payload = "root|probe|s7|{}"
@@ -117,6 +119,7 @@ async def test_seed_reloads_after_dek_key_rotation(
     r = await client.post("/api/v1/vault/unseal", json={"password": master_password})
     assert r.status_code == 200
     assert vault.has_audit_identity
+    pq_pub_before = await vault.audit_mldsa65()
     pub_before = vault.audit_identity_pub
     try:
         tok = await _admin_token_under_current()
@@ -132,5 +135,6 @@ async def test_seed_reloads_after_dek_key_rotation(
             loaded = await load_audit_identity_into_ram(db)
         assert loaded is True
         assert vault.audit_identity_pub == pub_before
+        assert await vault.audit_mldsa65() == pq_pub_before
     finally:
         await _teardown(client, master_password, master_password)

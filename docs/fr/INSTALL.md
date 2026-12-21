@@ -139,9 +139,29 @@ et le modèle de protection mémoire.
 | Conteneur | [`DEPLOYMENT.md` section 10](DEPLOYMENT.md#10-mises-à-jour) : tirer les nouvelles images et recréer |
 | Natif | [`INSTALL-NATIVE.md` section 10](INSTALL-NATIVE.md#10-procédure-de-mise-à-jour) : relancer l'installeur par-dessus l'install existante |
 
-Les deux conservent vos données : la base, le journal d'audit et le mot de passe
-maître sont intacts. Le vault revient **scellé**, comme après n'importe quel
-redémarrage.
+### Instance autonome en production
+
+1. Avant la mise à jour, vérifiez que vous disposez d’une sauvegarde PostgreSQL
+   récente dont vous avez testé la restauration. Si nécessaire, créez un
+   `pg_dump` chiffré et conservez aussi vos archives d’audit sur disque.
+   L’export du coffre depuis l’interface est partiel. [Procédure de sauvegarde](DISASTER-RECOVERY.md)
+2. Gardez la politique d’audit actuelle (`auto` par défaut). Suivez la
+   procédure conteneur ou native ci-dessus en conservant la base et les volumes
+   existants. La migration SQL s’applique **en place, sans dump/import**.
+   Sur une instance autonome, aucune configuration HA ni rotation de CA
+   n’est nécessaire. Les utilisateurs conservent leurs identifiants.
+3. Vérifiez dans les journaux de l’API que le schéma a été appliqué. Si le
+   coffre est scellé après le redémarrage, déverrouillez-le avec vos moyens
+   habituels. Vérifiez que `GET /readiness` répond HTTP 200, puis lancez
+   `rhorizon audit verify` avec un compte habilité.
+
+### Ruptures de compatibilité en cas d’activation
+
+| Option activée | Conséquence et ordre de mise à jour |
+|---|---|
+| Audit ML-DSA-65, y compris en instance autonome | Les anciens vérificateurs ne lisent pas les nouvelles preuves v2. Mettez à jour l’API, les processus de garde des clés et les outils de vérification hors ligne avant d’activer l’option. Conservez l’empreinte Ed25519 pour les anciens exports et distribuez la nouvelle empreinte par un canal de confiance. Revenir à `auto` agit sur les signatures futures. [Signature des journaux](POST-QUANTUM.md#changer-la-signature-des-journaux) |
+| Enveloppes hybrides, cluster HA uniquement | Le mode hybride refuse les enveloppes v1. Un nœud sans clé hybride attestée risque la quarantaine à la prochaine rotation. Mettez à jour tous les nœuds et vérifiez leurs clés avant la bascule. [Contrôle des nœuds](../docs/howto/high-availability.md#rotation-envelopes) |
+| Certificats mTLS ML-DSA-65, cluster HA uniquement | Un client ou un proxy incompatible peut perdre la connexion après renouvellement. Testez le parcours TLS en préproduction, conservez l’ancienne CA publique, puis coordonnez `rhorizon cluster rotate-ca` avec la distribution de la nouvelle CA. Contrôlez chaque nœud pendant le délai de grâce. [Rotation des certificats](../docs/howto/high-availability.md#cluster-certificates) |
 
 ## Désinstallation
 

@@ -114,7 +114,7 @@ async def cluster_refresh_cert(
 
     On success :
 
-    - mints a fresh Ed25519 keypair + signs it with the cluster CA
+    - mints a fresh node keypair + signs it with the cluster CA
       (90 days validity, configurable via cluster_node_cert_validity_days),
     - UPDATEs vault_cluster_nodes (cert_fingerprint, cert_not_after,
       force_renew_at=NULL),
@@ -470,9 +470,7 @@ async def cluster_rotate_ca(
 
     - Suspected CA key compromise (the wrapped key never leaves the
       master process, but a defensive rotation closes the question).
-    - Planned algorithm migration (today the CA is Ed25519 ; a future
-      slice may switch to a PQC primitive -- rotate-ca is the
-      forward-compat handle).
+    - Migration to the configured cluster signature algorithm.
     - Periodic hygiene at the operator's discretion (the default CA
       validity is 10 years ; daily rotation buys nothing, but a yearly
       rotation is reasonable for compliance-heavy deployments).
@@ -484,7 +482,7 @@ async def cluster_rotate_ca(
        single generation of CA in transit at a time -- the operator
        waits for the reaper to drop the prev (all-nodes-rotated OR
        grace expired) before staging another rotation.
-    2. ``cluster_ca.rotate_cluster_ca`` mints a fresh Ed25519 CA,
+    2. ``cluster_ca.rotate_cluster_ca`` mints a CA using the configured algorithm,
        moves the current cert to ``cluster_ca_cert_prev``, writes
        ``cluster_ca_rotated_at = NOW``, and swaps in the new
        cert + wrapped key.
@@ -555,6 +553,7 @@ async def cluster_rotate_ca(
         action="cluster_ca_rotated",
         target="cluster",
         detail={
+            "algorithm": settings.cluster_ca_algorithm,
             "prev_fingerprint": prev_fingerprint,
             "new_fingerprint": new_fingerprint,
             "grace_window_secs": settings.cluster_ca_grace_window_secs,

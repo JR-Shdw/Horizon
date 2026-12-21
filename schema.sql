@@ -251,14 +251,31 @@ CREATE INDEX IF NOT EXISTS idx_vault_audit_verify_requested
 -- These are deliberately outside vault_audit: an incremental verifier must be
 -- able to authenticate its starting point before trusting any chain row after
 -- it. The payload contains the exact main/lite/archive high-water marks and is
--- signed directly by the cluster Ed25519 audit identity.
+-- signed by the configured audit evidence signer.
 CREATE TABLE IF NOT EXISTS vault_audit_verification_anchors (
     id           UUID PRIMARY KEY,
     completed_at TIMESTAMPTZ NOT NULL,
     payload      JSONB NOT NULL,
-    signature    TEXT NOT NULL CHECK (length(signature) = 128),
+    signature    TEXT NOT NULL CONSTRAINT audit_anchor_signature_length
+                 CHECK (length(signature) IN (128, 6618)),
     signer_fpr   TEXT NOT NULL REFERENCES vault_audit_signer_certs(fingerprint)
 );
+
+-- Upgrade the original inline Ed25519 length check once, in the same
+-- transaction. Existing receipts and their signed bytes stay untouched.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'vault_audit_verification_anchors'::regclass
+          AND conname = 'vault_audit_verification_anchors_signature_check'
+    ) THEN
+        ALTER TABLE vault_audit_verification_anchors
+            DROP CONSTRAINT vault_audit_verification_anchors_signature_check,
+            ADD CONSTRAINT audit_anchor_signature_length
+                CHECK (length(signature) IN (128, 6618));
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_vault_audit_verification_anchor_completed
     ON vault_audit_verification_anchors (completed_at DESC, id DESC);
@@ -850,6 +867,10 @@ CREATE TABLE IF NOT EXISTS vault_cluster_nodes (
 -- cluster_auto_promote_cooldown_secs. NULL (pre-migration rows, the
 -- /cluster/init primary) is treated as "no cooldown" (eligible).
 
+-- Upgraded nodes advertise both recipient keys before hybrid writes are enabled.
+ALTER TABLE vault_cluster_nodes ADD COLUMN IF NOT EXISTS rekey_pub_hybrid BYTEA,
+    ADD COLUMN IF NOT EXISTS rekey_attestation JSONB;
+
 CREATE UNIQUE INDEX IF NOT EXISTS vault_cluster_nodes_uuid_ip
     ON vault_cluster_nodes (node_uuid, source_ip);
 -- Faille 12 (volume-wipe rejoin): at most one non-evicted row per source_ip.
@@ -955,6 +976,8 @@ CREATE TABLE IF NOT EXISTS vault_rekey_envelope (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (key_epoch, node_uuid)
 );
+
+ALTER TABLE vault_rekey_envelope ADD COLUMN IF NOT EXISTS recipient_fpr BYTEA;
 CREATE INDEX IF NOT EXISTS idx_vault_rekey_envelope_age
     ON vault_rekey_envelope (created_at);
 

@@ -8,12 +8,21 @@ import json
 import tarfile
 from uuid import uuid4
 
-from api.app.audit_export import EXPORT_SCHEMA, canonical_export_manifest
+import pytest
+from api.app.audit_export import (
+    EXPORT_SCHEMA,
+    EXPORT_SCHEMA_V2,
+    canonical_export_manifest,
+)
 from api.app.audit_identity import ensure_audit_identity
 from api.app.audit_mtree import create_audit_lite_checkpoint
+from api.app.config import settings
 from api.app.database import async_session
-from cli.rhorizon.audit_bundle import verify_bundle
+from cli.rhorizon.audit_bundle import AuditBundleError, verify_bundle
+from cli.rhorizon.main import app as cli_app
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+from typer.testing import CliRunner
 
 
 def _bundle_members(content: bytes) -> dict[str, bytes]:
@@ -27,9 +36,11 @@ def _bundle_members(content: bytes) -> dict[str, bytes]:
     return result
 
 
+@pytest.mark.parametrize("algorithm", ["ed25519", "ml-dsa-65"])
 async def test_export_contains_both_logs_and_signed_manifest(
-    client, master_password, admin_token, tmp_path
+    client, master_password, admin_token, tmp_path, monkeypatch, algorithm
 ):
+    monkeypatch.setattr(settings, "audit_signature_algorithm", algorithm)
     await client.post("/api/v1/vault/unseal", json={"password": master_password})
     async with async_session() as db:
         await ensure_audit_identity(db)
@@ -52,6 +63,7 @@ async def test_export_contains_both_logs_and_signed_manifest(
     verified = await client.get("/api/v1/vault/audit/verify", headers=headers)
     assert verified.status_code == 200, verified.text
     assert verified.json()["evidence_intact"] is True
+    assert verified.json()["verification_anchor"]["sig_alg"] == algorithm
 
     response = await client.post("/api/v1/vault/audit/export", json={}, headers=headers)
     assert response.status_code == 200, response.text
@@ -60,7 +72,9 @@ async def test_export_contains_both_logs_and_signed_manifest(
 
     members = _bundle_members(response.content)
     manifest = json.loads(members["manifest.json"])
-    assert manifest["schema"] == EXPORT_SCHEMA
+    assert manifest["schema"] == (
+        EXPORT_SCHEMA if algorithm == "ed25519" else EXPORT_SCHEMA_V2
+    )
     assert manifest["counts"]["main_live_rows"] >= 1
     assert manifest["counts"]["lite_live_rows"] >= 1
     assert manifest["source_verification"]["evidence_intact"] is True
@@ -99,7 +113,9 @@ async def test_export_contains_both_logs_and_signed_manifest(
     )
     public_key = bytes.fromhex(signer["public_key"])
     assert hashlib.sha256(public_key).hexdigest() == signature["signer_fpr"]
-    Ed25519PublicKey.from_public_bytes(public_key).verify(
+    assert signature["algorithm"] == algorithm
+    key_type = Ed25519PublicKey if algorithm == "ed25519" else MLDSA65PublicKey
+    key_type.from_public_bytes(public_key).verify(
         bytes.fromhex(signature["value"]),
         canonical_export_manifest(manifest).encode("ascii"),
     )
@@ -107,6 +123,30 @@ async def test_export_contains_both_logs_and_signed_manifest(
     saved.write_bytes(response.content)
     offline = verify_bundle(saved, expected_signer_fpr=signature["signer_fpr"])
     assert offline["counts"] == manifest["counts"]
+    assert offline["signature_algorithm"] == algorithm
+    cli_result = CliRunner().invoke(
+        cli_app,
+        [
+            "audit",
+            "verify-export",
+            str(saved),
+            "--trusted-signer",
+            signature["signer_fpr"],
+        ],
+    )
+    assert cli_result.exit_code == 0, cli_result.output
+    assert algorithm in cli_result.output
+    with pytest.raises(AuditBundleError, match="pinned"):
+        verify_bundle(saved, expected_signer_fpr="0" * 64)
+    manifest["requested_by"] = "altered"
+    members["manifest.json"] = json.dumps(manifest).encode()
+    with tarfile.open(saved, "w:gz") as archive:
+        for member_name, data in members.items():
+            info = tarfile.TarInfo(member_name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    with pytest.raises(AuditBundleError, match="signature is invalid"):
+        verify_bundle(saved, expected_signer_fpr=signature["signer_fpr"])
 
 
 async def test_export_rejects_empty_or_reversed_range(

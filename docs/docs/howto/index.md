@@ -4,6 +4,9 @@ Recipes for the common operational tasks. Each page is task-focused
 and assumes you've gone through the [quickstart](../quickstart/index.md)
 and have a running, unsealed vault.
 
+- [**Upgrade and compatibility**](upgrade.md) - standalone upgrade steps and
+  compatibility changes when enabling new audit or HA algorithms.
+
 - [**Agents (rh-fetch / rh-inject / rh-watch)**](agents.md) - the three
   Rust binaries for delivering secrets to your services.
 - [**MCP (LLM access)**](mcp.md) - give an AI assistant (Cursor, Cline,

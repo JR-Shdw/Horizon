@@ -25,12 +25,13 @@ from starlette.background import BackgroundTask
 
 from ..audit import _audit_dir, log_action, log_mcp_action
 from ..audit_archive import latest_prune_anchor
+from ..audit_identity import fingerprint, verify_audit_proof
 from ..audit_keyring import load_audit_keyring
 from ..audit_mtree import (
     verify_audit_lite_checkpoints,
     verify_audit_lite_incremental,
 )
-from ..audit_payload import audit_row_payload
+from ..audit_payload import audit_mcp_payload, audit_mldsa_message, audit_row_payload
 from ..audit_verify_anchor import (
     LEGACY_ADOPTION_SCHEMA,
     legacy_unsigned_row_commitment,
@@ -244,6 +245,23 @@ def _row_payload(r) -> str:
 
 def _row_payload_mcp(r) -> str:
     """The signed payload for a vault_audit_mcp row (must match log_mcp_action)."""
+    if r.sig_alg == "ml-dsa-65":
+        return audit_mcp_payload(
+            row_id=r.id,
+            timestamp=r.timestamp,
+            actor=r.actor,
+            action=r.tool,
+            agent_token_id=r.agent_token_id,
+            backend=r.backend,
+            hub=r.hub,
+            decision=r.decision,
+            target=r.target,
+            detail=r.detail,
+            ip_address=r.ip_address,
+            key_epoch=r.key_epoch,
+            sig_alg=r.sig_alg,
+            signer_fpr=r.signer_fpr,
+        )
     detail = r.detail if isinstance(r.detail, dict) else {}
     return (
         f"{r.actor}|{r.hub or ''}|{r.backend}|{r.tool}|{r.target or ''}|"
@@ -252,7 +270,7 @@ def _row_payload_mcp(r) -> str:
 
 
 async def _load_signer_pubs(db: AsyncSession) -> dict[str, bytes]:
-    """Map {signer_fpr: ed25519 public key} from the public signer registry.
+    """Map {signer_fpr: public key} from the public signer registry.
 
     Public material only -- no dek_key, so this works while the vault is SEALED.
     """
@@ -270,22 +288,24 @@ async def _row_verified(
     current_epoch: int,
     keyring: dict[int, bytes],
     signer_pubs: dict[str, bytes],
-    payload: str | None = None,
+    journal: str = "main",
 ) -> bool | None:
     """Verify one audit row against the chain.
 
-    Dispatches on ``sig_alg``: ``ed25519`` rows verify with the signer's PUBLIC
-    key (deterministic, host-independent, works sealed); ``hmac`` rows use the
-    per-epoch keyring (needs the in-RAM key). Returns True/False, or None for an
-    hmac row that cannot be checked because the vault is sealed (not a break --
-    the chain still threads through its known signature). ``payload`` overrides the
-    default vault_audit payload (used by the MCP chain, which has its own layout).
+    Ed25519 and ML-DSA-65 use the stored public key. HMAC verification
+    requires the epoch key and returns None while sealed.
     """
     try:
-        payload = payload if payload is not None else _row_payload(r)
+        payload = _row_payload_mcp(r) if journal == "mcp" else _row_payload(r)
+        if r.sig_alg == "ml-dsa-65":
+            pub = signer_pubs.get(r.signer_fpr)
+            if pub is None or fingerprint(pub) != r.signer_fpr:
+                return False
+            message = audit_mldsa_message(journal, prev_sig, payload)
+            return verify_audit_proof(r.sig_alg, pub, message, r.signature)
     except (AttributeError, TypeError, ValueError):
         return False
-    if (r.sig_alg or "hmac") == "ed25519":
+    if r.sig_alg == "ed25519":
         pub = signer_pubs.get(r.signer_fpr)
         if pub is None:
             return False
@@ -293,6 +313,8 @@ async def _row_verified(
             return True
         # Fallback: a preceding sealed (unsigned) entry chained as "unsigned".
         return verify_audit_ed25519(pub, payload, "unsigned", r.signature)
+    if r.sig_alg not in (None, "hmac"):
+        return False
     if sealed:
         return None  # symmetric chain needs the audit_key, which a sealed vault lacks
     expected, legacy = await _expected_sigs(
@@ -353,7 +375,7 @@ async def list_audit(
     # point callers at /verify for the authoritative full-chain check.
     content_filtered = bool(actor or action)
 
-    # per-epoch keys (hmac rows) + public signer keys (ed25519 rows).
+    # per-epoch keys (hmac rows) + public signer keys (asymmetric rows).
     # Skipped for a content-filtered query (no verification -> no key material).
     if content_filtered:
         keyring, current_epoch, signer_pubs = {}, 0, {}
@@ -412,7 +434,7 @@ async def list_audit(
             )
             continue
 
-        # Verify with the entry's own scheme: ed25519 (public key) or hmac
+        # Verify with the entry's own scheme: asymmetric (public key) or hmac
         # (per-epoch keyring). list_audit requires an unsealed vault, so the
         # hmac path always has its keys (sealed=False -> never None). Skipped
         # entirely for a content-filtered (non-contiguous) result.
@@ -441,6 +463,8 @@ async def list_audit(
                 "detail": r.detail if isinstance(r.detail, dict) else {},
                 "ip_address": r.ip_address,
                 "payload_version": r.payload_version,
+                "sig_alg": r.sig_alg,
+                "signer_fpr": r.signer_fpr,
                 "verified": verified,
             }
         )
@@ -659,7 +683,7 @@ async def _verify_auth(
 
     Unsealed: normal audit:r bearer token (strong auth). Sealed: bearer is
     impossible (the hmac_key is gone), so fall back to the perimeter CIDR gate
-    and verify only the ed25519 portion. Sealed verify is opt-in and OFF by
+    and verify the publicly signed portion. Sealed verify is opt-in and OFF by
     default (empty audit_verify_allowed_cidrs -> 503).
     """
     if vault.sealed:
@@ -688,7 +712,7 @@ async def verify_chain(
 ):
     """Full chain verification - returns first broken link if any.
 
-    Asymmetric (ed25519) entries verify with the public signer key, so this
+    Asymmetric entries verify with the public signer key, so this
     works while the vault is SEALED -- reachable then via the perimeter CIDR gate
     (audit_verify_allowed_cidrs), since bearer auth needs the in-RAM hmac_key.
     A sealed vault cannot check legacy hmac entries -- those are reported as
@@ -698,7 +722,7 @@ async def verify_chain(
     verify_started = time.perf_counter()
     sealed = vault.sealed
 
-    # Public signer keys (ed25519) -- no secret, works sealed. Per-epoch hmac
+    # Public signer keys -- no secret, works sealed. Per-epoch hmac
     # keyring only when unsealed (a sealed vault has no dek_key to decrypt it).
     signer_pubs = await _load_signer_pubs(db)
     keyring = {} if sealed else await _load_audit_keyring_via_vault(db)
@@ -993,6 +1017,7 @@ async def verify_chain(
             result["verification_anchor"] = {
                 "id": anchor["id"],
                 "completed_at": anchor["completed_at"],
+                "sig_alg": anchor["payload"].get("sig_alg", "ed25519"),
                 "signer_fpr": anchor["signer_fpr"],
                 "signature": anchor["signature"],
             }
@@ -1029,6 +1054,7 @@ async def verify_chain(
             result["legacy_adoption_candidate"] = {
                 "id": candidate["id"],
                 "completed_at": candidate["completed_at"],
+                "sig_alg": candidate["payload"].get("sig_alg", "ed25519"),
                 "signer_fpr": candidate["signer_fpr"],
                 "signature": candidate["signature"],
             }
@@ -1354,6 +1380,7 @@ async def verify_chain_incremental(
         "verification_anchor": {
             "id": anchor["id"],
             "completed_at": anchor["completed_at"],
+            "sig_alg": anchor["payload"].get("sig_alg", "ed25519"),
             "valid": True,
             "fresh": anchor_fresh,
             "age_seconds": anchor_age_seconds,
@@ -1520,6 +1547,7 @@ async def adopt_legacy_audit_baseline(
         "verification_anchor": {
             "id": anchor["id"],
             "completed_at": anchor["completed_at"],
+            "sig_alg": anchor["payload"].get("sig_alg", "ed25519"),
             "signer_fpr": anchor["signer_fpr"],
         },
         "legacy_adopted_unsigned_entries": len(commitments),
@@ -1714,20 +1742,14 @@ async def list_mcp_audit(
         ).fetchone()
         if seed_row:
             prev_sig = seed_row.signature
-        else:
-            # No predecessor row: either genuinely the first entry ever, or the
-            # oldest SURVIVING entry after a prune. The anchor distinguishes
-            # them; without this the first page after a prune reports a
-            # spurious break.
-            listing_anchor = await latest_prune_anchor(db)
-            if listing_anchor:
-                prev_sig = listing_anchor["pruned_through_signature"]
 
     for r in rows:
         base_item = {
             "id": str(r.id),
             "timestamp": r.timestamp.isoformat(),
             "agent_token_id": str(r.agent_token_id) if r.agent_token_id else None,
+            "sig_alg": r.sig_alg,
+            "signer_fpr": r.signer_fpr,
             "actor": r.actor,
             "hub": r.hub,
             "backend": r.backend,
@@ -1750,7 +1772,7 @@ async def list_mcp_audit(
                 current_epoch=current_epoch,
                 keyring=keyring,
                 signer_pubs=signer_pubs,
-                payload=_row_payload_mcp(r),
+                journal="mcp",
             )
             if not verified:
                 chain_intact = False
@@ -1771,9 +1793,9 @@ async def verify_mcp_chain(
         rows = (
             await db.execute(
                 text("""
-                    SELECT id, timestamp, actor, hub, backend, tool, target,
-                           decision, detail, signature, key_epoch, sig_alg,
-                           signer_fpr
+                    SELECT id, timestamp, agent_token_id, ip_address, actor, hub,
+                           backend, tool, target, decision, detail, signature,
+                           key_epoch, sig_alg, signer_fpr
                     FROM vault_audit_mcp
                     ORDER BY timestamp ASC, id ASC
                 """)
@@ -1799,7 +1821,7 @@ async def verify_mcp_chain(
             current_epoch=current_epoch,
             keyring=keyring,
             signer_pubs=signer_pubs,
-            payload=_row_payload_mcp(r),
+            journal="mcp",
         )
         if verified is None:
             unverifiable_while_sealed += 1

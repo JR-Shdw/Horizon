@@ -398,6 +398,19 @@ impl RuntimeBundleSlot {
         audit_ed25519_sign(seed.as_slice(), payload, prev_signature)
     }
 
+    pub fn audit_mldsa65(&self, message: Option<&str>) -> Result<Vec<u8>, String> {
+        let current = self
+            .current
+            .lock()
+            .map_err(|e| format!("runtime bundle lock poisoned: {e}"))?;
+        let loaded = current.as_ref().ok_or_else(|| "vault sealed".to_string())?;
+        let seed = loaded
+            .audit_seed
+            .as_ref()
+            .ok_or_else(|| "audit_seed not loaded".to_string())?;
+        crate::operations::audit_mldsa65(seed.as_slice(), message)
+    }
+
     pub fn audit_sign_identity_raw(
         &self,
         message: &[u8],

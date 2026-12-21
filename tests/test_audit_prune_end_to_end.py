@@ -200,8 +200,9 @@ async def test_a_pruned_chain_still_verifies(
 
     monkeypatch.setattr(audit_module, "chain_timestamp", _AuditClock.chain_timestamp)
     monkeypatch.setattr(settings, "audit_dir", str(tmp_path))
-    old_day = date.today() - timedelta(days=400)
-    second_old_day = date.today() - timedelta(days=200)
+    today = datetime.now(timezone.utc).date()
+    old_day = today - timedelta(days=400)
+    second_old_day = today - timedelta(days=200)
 
     _AuditClock.set_day(old_day)
     first_lite = await _write_lite_checkpoint("old-lite")
@@ -294,7 +295,7 @@ async def test_a_pruned_chain_still_verifies(
     # first prune anchor is now part of the newly archived prefix. The second
     # anchor must supersede it instead of leaving that old row live and making
     # verification consume the same signed history twice.
-    _AuditClock.set_day(date.today())
+    _AuditClock.set_day(today)
     await _write_chain_rows(3, actor="prune-second-recent")
     third_lite = await _write_lite_checkpoint("second-recent-lite")
     assert third_lite["created"] is True
@@ -302,7 +303,7 @@ async def test_a_pruned_chain_still_verifies(
 
     async with async_session() as db:
         sealed_again = await audit_archive.seal_completed_archives(
-            db, audit_dir=tmp_path, today=date.today(), actor="prune-seal-2"
+            db, audit_dir=tmp_path, today=today, actor="prune-seal-2"
         )
         await db.commit()
     assert sealed_again["sealed_days"] == [second_old_day.isoformat()], sealed_again
@@ -313,7 +314,7 @@ async def test_a_pruned_chain_still_verifies(
             db,
             audit_dir=tmp_path,
             retention_days=30,
-            today=date.today(),
+            today=today,
             actor="prune-anchor-2",
         )
         await db.commit()

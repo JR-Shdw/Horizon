@@ -207,11 +207,12 @@ class VaultState:
         # keypair is STABLE across a rotation re-unseal -- otherwise the
         # published pub would desync every rotation). seal() drops the wrapped
         # private-key ciphertext and public-key references; a fresh unseal
-        # cycle regenerates the pair. A dedicated keypair (not the Ed25519 mTLS
+        # cycle regenerates the pair. A dedicated keypair (not the mTLS
         # identity) keeps encryption separate from signing and avoids coupling
-        # the envelope to certificate rotation. The Ed25519 identity signs the
+        # the envelope to certificate rotation. The cluster identity signs the
         # origin; it is never used for confidentiality.
         self._rekey_sk_enc: bytes | None = None
+        self._hybrid_rekey_pair: tuple[bytes, bytes] | None = None
         self._rekey_pub: bytes | None = None
 
         # Primary Ed25519 audit identity signer. The symmetric audit_key remains
@@ -341,6 +342,19 @@ class VaultState:
         self._rekey_pub = bytes(public_key)
         self._rekey_sk_enc = bytes(encrypted_private)
         return self._rekey_pub
+
+    def ensure_hybrid_rekey_keypair(self) -> bytes | None:
+        """Advertise a second recipient key before switching rotation policy."""
+        if self._sealed:
+            return None
+        if self._hybrid_rekey_pair is None:
+            self._hybrid_rekey_pair = self._wrap.generate_hybrid_rekey_keypair()
+        return self._hybrid_rekey_pair[0]
+
+    def hybrid_rekey_open(self, envelope: bytes, aad: bytes) -> bytearray:
+        if self._sealed or self._hybrid_rekey_pair is None:
+            raise VaultSealedError()
+        return self._wrap.hybrid_rekey_open(self._hybrid_rekey_pair[1], envelope, aad)
 
     @property
     def rekey_public_key(self) -> bytes | None:
@@ -946,6 +960,19 @@ class VaultState:
             )
         return self._audit_sign_local(payload, prev_signature)
 
+    def _audit_mldsa65_local(self, message: str | None) -> str:
+        if self._audit_signer is None:
+            raise VaultSealedError()
+        return self._audit_signer.mldsa65(message)
+
+    async def audit_mldsa65(self, message: str | None = None) -> str:
+        """Return the public key, or sign a message using the protected identity."""
+        if self._rpc_client is not None:
+            return await self._call_rpc(
+                "audit_mldsa65", {} if message is None else {"message": message}
+            )
+        return self._audit_mldsa65_local(message)
+
     async def audit_sign_identity(self, payload: str, prev_signature: str = "") -> str:
         """Ed25519-sign an audit entry with the per-node identity.
 
@@ -1319,6 +1346,7 @@ class VaultState:
             "_rekey_sk_enc",
         ):
             setattr(self, attr, None)
+        self._hybrid_rekey_pair = None
         self._rekey_pub = None
         # Drop the audit signer -- the Rust AuditSigner Drop zeroizes + munlocks
         # the mlock'd seed. A sealed process holds no signing key; the next

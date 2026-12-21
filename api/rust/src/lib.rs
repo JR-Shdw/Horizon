@@ -40,6 +40,7 @@ use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 
 mod gf256_ct;
+mod ha_rekey;
 
 // key_share stays private for normal (Python wheel) builds, its
 // pub items (ShamirShare, KeyServer, KeyClient) are surfaced through
@@ -580,6 +581,25 @@ impl WrapKey {
         Ok((PyBytes::new(py, &public), PyBytes::new(py, &wrapped?)))
     }
 
+    fn generate_hybrid_rekey_keypair<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let (public, seed) = ha_rekey::generate(&self.key).map_err(PyValueError::new_err)?;
+        Ok((PyBytes::new(py, &public), PyBytes::new(py, &seed)))
+    }
+
+    fn hybrid_rekey_open<'py>(
+        &self,
+        py: Python<'py>,
+        seed: &[u8],
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> PyResult<Bound<'py, PyByteArray>> {
+        let key = ha_rekey::open(&self.key, seed, envelope, aad).map_err(PyValueError::new_err)?;
+        Ok(PyByteArray::new(py, &key.data))
+    }
+
     /// Unwrap this process' X25519 private key and open a libsodium-compatible
     /// sealed box without exposing the private key to Python.
     fn rekey_seal_open<'py>(
@@ -900,6 +920,14 @@ impl AuditSigner {
         message.push_str(payload);
         let sig: Signature = sk.sign(message.as_bytes());
         Ok(hex::encode(sig.to_bytes()))
+    }
+
+    /// Return the audit ML-DSA-65 public key or a signature over the supplied message.
+    #[pyo3(signature = (message=None))]
+    fn mldsa65(&self, message: Option<&str>) -> PyResult<String> {
+        rhorizon_custody_core::operations::audit_mldsa65(&self.seed, message)
+            .map(hex::encode)
+            .map_err(PyValueError::new_err)
     }
 
     /// Ed25519-sign arbitrary raw bytes and return the 64-byte signature.
@@ -1553,6 +1581,19 @@ fn rekey_seal<'py>(
     Ok(PyBytes::new(py, &ciphertext))
 }
 
+#[pyfunction]
+fn hybrid_rekey_seal<'py>(
+    py: Python<'py>,
+    public: &[u8],
+    key: &Bound<'_, PyByteArray>,
+    aad: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    // SAFETY: the GIL stays held and seal does not call into Python.
+    let encrypted =
+        ha_rekey::seal(public, unsafe { key.as_bytes() }, aad).map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &encrypted))
+}
+
 /// AES-256-GCM cipher holding the dek_key mlock'd in Rust -- a drop-in for
 /// `cryptography.AESGCM`: encrypt/decrypt take an EXTERNAL 12-byte nonce and the
 /// ciphertext is tag-appended (no nonce prepended), matching the DEK storage
@@ -1757,6 +1798,7 @@ fn rhorizon_crypto(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(memory_lock_status, m)?)?;
     m.add_function(wrap_pyfunction!(secure_zero, m)?)?;
     m.add_function(wrap_pyfunction!(rekey_seal, m)?)?;
+    m.add_function(wrap_pyfunction!(hybrid_rekey_seal, m)?)?;
     m.add_function(wrap_pyfunction!(ed25519_audit_verify, m)?)?;
     m.add_function(wrap_pyfunction!(verify_ml_dsa, m)?)?;
     m.add_function(wrap_pyfunction!(mlkem_encaps, m)?)?;

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2024-2026 shdw <horizon@resurgamus.com>
-"""Audit logging with versioned Ed25519/HMAC chained signatures.
+"""Audit logging with versioned chained signatures.
 
 Author: shdw <horizon@resurgamus.com>
 Project: Resurgamus Horizon - minimal AGPL-3.0 vault for infra automation.
@@ -26,6 +26,7 @@ and read-only. Admin can only delete files older than 30 days.
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -33,9 +34,11 @@ from uuid import uuid4
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .audit_identity import resolve_signer_fpr
+from .audit_identity import AuditEvidenceSigner, resolve_signer_fpr
 from .audit_payload import (
     CURRENT_AUDIT_PAYLOAD_VERSION,
+    audit_mcp_payload,
+    audit_mldsa_message,
     audit_payload_v2,
     canonical_audit_detail,
 )
@@ -153,6 +156,54 @@ async def chain_timestamp(db: AsyncSession) -> datetime:
     return value
 
 
+async def _sign_entry(
+    db: AsyncSession,
+    journal: str,
+    signed: bool,
+    prev_sig: str,
+    payload_for: Callable[[str, str | None], str],
+) -> tuple[str, str, str | None]:
+    if not signed:
+        audit_sign_path.labels(path="unsigned").inc()
+        return "unsigned", "hmac", None
+
+    policy = settings.audit_signature_algorithm
+    if policy == "ml-dsa-65":
+        signer = await AuditEvidenceSigner.load(db)
+        fpr = signer.fingerprint
+        message = audit_mldsa_message(journal, prev_sig, payload_for(policy, fpr))
+        signature = await signer.sign(message)
+        audit_sign_path.labels(path="ml-dsa-65").inc()
+        return signature, policy, fpr
+
+    fpr = await resolve_signer_fpr(db)
+    if fpr is not None:
+        try:
+            signature = await vault.audit_sign_identity(
+                payload_for("ed25519", fpr), prev_sig
+            )
+        except Exception:
+            if policy != "auto":
+                raise
+            _log.warning(
+                "Ed25519 signing failed for journal %s; using HMAC",
+                journal,
+                exc_info=True,
+            )
+        else:
+            audit_sign_path.labels(
+                path="ed25519_local"
+                if vault.has_audit_identity
+                else "ed25519_delegated"
+            ).inc()
+            return signature, "ed25519", fpr
+    elif policy == "ed25519":
+        raise RuntimeError("required Ed25519 audit identity is unavailable")
+    signature = await vault.audit_sign(payload_for("hmac", None), prev_sig)
+    audit_sign_path.labels(path="hmac_fallback" if fpr is not None else "hmac").inc()
+    return signature, "hmac", None
+
+
 async def log_action(
     db: AsyncSession,
     actor: str,
@@ -239,51 +290,9 @@ async def log_action(
             signer_fpr=fingerprint,
         )
 
-    # Asymmetric (Ed25519) chain whenever the cluster has an audit identity,
-    # else the legacy symmetric HMAC chain. sig_alg tags each row so
-    # /audit/verify dispatches per entry (public-key verify for ed25519, the
-    # per-epoch keyring for hmac). The master signs locally; a follower
-    # delegates to the master over RPC and tags the row with the shared cluster
-    # fpr, so the whole cluster writes ed25519 (a follower writing hmac would
-    # reintroduce the per-epoch cross-host fragility ed25519 kills). The
-    # audit_key / Ed25519 seed stay inside Rust.
-    if not signed:
-        signature, sig_alg, signer_fpr = "unsigned", "hmac", None
-        audit_sign_path.labels(path="unsigned").inc()
-    else:
-        ed_fpr = await resolve_signer_fpr(db)
-        if ed_fpr is not None:
-            try:
-                payload = payload_for("ed25519", ed_fpr)
-                signature = await vault.audit_sign_identity(payload, prev_sig)
-                sig_alg, signer_fpr = "ed25519", ed_fpr
-                audit_sign_path.labels(
-                    path="ed25519_local"
-                    if vault.has_audit_identity
-                    else "ed25519_delegated"
-                ).inc()
-            except Exception:
-                # An identity exists but signing failed -- typically a master
-                # mid-failover that has not reloaded the signer yet. Keep the
-                # chain WRITABLE with hmac for this one entry rather than 500;
-                # the hmac_fallback metric makes the (transient) mixing visible.
-                _log.warning(
-                    "audit_sign_identity failed; hmac fallback for one entry "
-                    "(action=%s)",
-                    action,
-                    exc_info=True,
-                )
-                sig_alg, signer_fpr = "hmac", None
-                signature = await vault.audit_sign(
-                    payload_for(sig_alg, signer_fpr), prev_sig
-                )
-                audit_sign_path.labels(path="hmac_fallback").inc()
-        else:
-            sig_alg, signer_fpr = "hmac", None
-            signature = await vault.audit_sign(
-                payload_for(sig_alg, signer_fpr), prev_sig
-            )
-            audit_sign_path.labels(path="hmac").inc()
+    signature, sig_alg, signer_fpr = await _sign_entry(
+        db, "main", signed, prev_sig, payload_for
+    )
 
     try:
         await db.execute(
@@ -381,9 +390,7 @@ async def log_mcp_action(
 ) -> None:
     """Write a chained, signed row to the DEDICATED MCP audit chain (vault_audit_mcp).
 
-    Same keyed signing as :func:`log_action` (ed25519-first, hmac fallback,
-    key_epoch) so ``/audit/mcp/verify`` works while sealed and survives key
-    rotation, but on a SEPARATE advisory-lock lineage
+    Same signing policy as :func:`log_action`, with a separate advisory-lock lineage
     (``rhorizon:cluster:audit_mcp_chain``) so high-volume MCP traffic never
     serializes behind secret/token CRUD. DB-only (no JSONL file), like
     vault_audit_lite. Emitted by the OPTIONAL MCP hub for every tool call
@@ -414,51 +421,51 @@ async def log_mcp_action(
         if row:
             prev_sig = row.signature
 
-    payload = (
-        f"{actor}|{hub or ''}|{backend}|{tool}|{target or ''}|{decision}|{detail_json}"
-    )
-    if not signed:
-        signature, sig_alg, signer_fpr = "unsigned", "hmac", None
-        audit_sign_path.labels(path="unsigned").inc()
-    else:
-        ed_fpr = await resolve_signer_fpr(db)
-        if ed_fpr is not None:
-            try:
-                signature = await vault.audit_sign_identity(payload, prev_sig)
-                sig_alg, signer_fpr = "ed25519", ed_fpr
-                audit_sign_path.labels(
-                    path="ed25519_local"
-                    if vault.has_audit_identity
-                    else "ed25519_delegated"
-                ).inc()
-            except Exception:
-                _log.warning(
-                    "audit_sign_identity failed; hmac fallback for one MCP entry "
-                    "(tool=%s)",
-                    tool,
-                    exc_info=True,
-                )
-                signature = await vault.audit_sign(payload, prev_sig)
-                sig_alg, signer_fpr = "hmac", None
-                audit_sign_path.labels(path="hmac_fallback").inc()
-        else:
-            signature = await vault.audit_sign(payload, prev_sig)
-            sig_alg, signer_fpr = "hmac", None
-            audit_sign_path.labels(path="hmac").inc()
-
     key_epoch_val = await get_key_epoch(db)
+    row_id = uuid4()
+    row_timestamp = await chain_timestamp(db)
+
+    def payload_for(algorithm, fpr):
+        if algorithm == "ml-dsa-65":
+            return audit_mcp_payload(
+                row_id=row_id,
+                timestamp=row_timestamp,
+                actor=actor,
+                action=tool,
+                agent_token_id=agent_token_id,
+                backend=backend,
+                hub=hub,
+                decision=decision,
+                target=target,
+                detail=detail or {},
+                ip_address=ip_address,
+                key_epoch=key_epoch_val,
+                sig_alg=algorithm,
+                signer_fpr=fpr,
+            )
+        return (
+            f"{actor}|{hub or ''}|{backend}|{tool}|{target or ''}|"
+            f"{decision}|{detail_json}"
+        )
+
+    signature, sig_alg, signer_fpr = await _sign_entry(
+        db, "mcp", signed, prev_sig, payload_for
+    )
 
     await db.execute(
         text("""
             INSERT INTO vault_audit_mcp
-                (agent_token_id, actor, hub, backend, tool, target, decision,
-                 detail, ip_address, signature, key_epoch, sig_alg, signer_fpr)
+                (id, timestamp, agent_token_id, actor, hub, backend, tool, target,
+                 decision, detail, ip_address, signature, key_epoch,
+                 sig_alg, signer_fpr)
             VALUES
-                (CAST(:agent AS uuid), :actor, :hub, :backend, :tool, :target,
-                 :decision, CAST(:detail AS jsonb), :ip, :sig, :key_epoch,
-                 :sig_alg, :signer_fpr)
+                (CAST(:id AS uuid), :timestamp, CAST(:agent AS uuid), :actor, :hub,
+                 :backend, :tool, :target, :decision, CAST(:detail AS jsonb),
+                 :ip, :sig, :key_epoch, :sig_alg, :signer_fpr)
         """),
         {
+            "id": str(row_id),
+            "timestamp": row_timestamp,
             "agent": agent_token_id,
             "actor": actor,
             "hub": hub,

@@ -19,6 +19,7 @@ from api.app.audit_verify_anchor import (
     legacy_unsigned_row_commitment,
     validate_legacy_adoption,
 )
+from api.app.config import settings
 from api.app.crypto import (
     generate_audit_identity,
     sign_audit_ed25519,
@@ -269,7 +270,7 @@ async def test_anchor_creation_requires_provisioned_identity(monkeypatch):
     async def no_identity(_db):
         return None
 
-    monkeypatch.setattr("api.app.audit_verify_anchor.resolve_signer_fpr", no_identity)
+    monkeypatch.setattr("api.app.audit_identity.resolve_signer_fpr", no_identity)
     with pytest.raises(RuntimeError, match="not provisioned"):
         await create_verification_anchor(_AnchorDb(), _full_result())
 
@@ -320,7 +321,11 @@ def test_anchor_builder_rejects_non_authoritative_result(changes):
 
 
 @pytest.mark.asyncio
-async def test_persisted_anchor_verifies_and_json_tamper_fails(client, master_password):
+@pytest.mark.parametrize("algorithm", ["ed25519", "ml-dsa-65"])
+async def test_persisted_anchor_verifies_and_json_tamper_fails(
+    client, master_password, monkeypatch, algorithm
+):
+    monkeypatch.setattr(settings, "audit_signature_algorithm", algorithm)
     await client.post("/api/v1/vault/unseal", json={"password": master_password})
     try:
         async with async_session() as db:
@@ -330,6 +335,12 @@ async def test_persisted_anchor_verifies_and_json_tamper_fails(client, master_pa
         async with async_session() as db:
             created = await create_verification_anchor(db, _full_result())
             await db.commit()
+        assert created["payload"].get("sig_alg", "ed25519") == algorithm
+        monkeypatch.setattr(
+            settings,
+            "audit_signature_algorithm",
+            "ed25519" if algorithm == "ml-dsa-65" else "ml-dsa-65",
+        )
         async with async_session() as db:
             loaded = await latest_verification_anchor(db)
         assert loaded is not None
@@ -545,6 +556,7 @@ async def test_legacy_adoption_requires_signed_candidate_and_detects_tamper(
     before = await _incremental(client, admin_token)
     assert before["evidence_incomplete_reasons"] == ["full_verification_anchor_missing"]
 
+    monkeypatch.setattr(settings, "audit_signature_algorithm", "ml-dsa-65")
     job_id = uuid4()
 
     async def completed_job(_job_id):
@@ -687,3 +699,20 @@ async def test_incremental_reports_archive_unavailable_and_snapshot_race(
     monkeypatch.setattr(audit_route, "_current_audit_state", advancing)
     raced = await _incremental(client, admin_token)
     assert "evidence_advanced_during_verify" in raced["evidence_incomplete_reasons"]
+
+
+@pytest.mark.asyncio
+async def test_mldsa_anchor_rejects_mismatched_registered_key(admin_token, monkeypatch):
+    monkeypatch.setattr(settings, "audit_signature_algorithm", "ml-dsa-65")
+    async with async_session() as db:
+        created = await create_verification_anchor(db, _full_result())
+        await db.execute(
+            text(
+                "UPDATE vault_audit_signer_certs SET public_key = :bad "
+                "WHERE fingerprint = :fpr"
+            ),
+            {"bad": b"invalid key", "fpr": created["signer_fpr"]},
+        )
+        assert (await latest_verification_anchor(db))["valid"] is False
+        with pytest.raises(RuntimeError, match="public registry"):
+            await create_verification_anchor(db, _full_result())

@@ -263,7 +263,7 @@ audit_sign_path = Counter(
     "rhorizon_audit_sign_path_total",
     "Audit entries written by signing path. hmac_fallback > 0 means an ed25519 "
     "identity exists but a node could not use it (cluster chain mixing - alert).",
-    ["path"],  # ed25519_local | ed25519_delegated | hmac | hmac_fallback | unsigned
+    ["path"],
 )
 audit_verify_duration = Histogram(
     "rhorizon_audit_verify_duration_seconds",

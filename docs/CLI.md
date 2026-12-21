@@ -542,7 +542,7 @@ rhorizon audit export evidence.tar.gz \
 
 The single supported format is `.tar.gz`. It contains mutation rows, read rows,
 overlapping sealed archives, signer public keys, Merkle and archive proofs, and
-an Ed25519-signed manifest covering every member's size and SHA-256 digest. The
+an Ed25519 (v1) or ML-DSA-65 (v2) signed manifest covering every member's size and SHA-256 digest. The
 download is written to a private temporary file and atomically renamed when
 complete; an existing destination requires `--force`.
 

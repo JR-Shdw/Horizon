@@ -10,11 +10,12 @@ import tarfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
 
 EXPORT_SCHEMA = "rhorizon.audit_evidence_export.v1"
-_MANIFEST_PREFIX = EXPORT_SCHEMA + "\0"
+EXPORT_SCHEMA_V2 = "rhorizon.audit_evidence_export.v2"
 _MAX_METADATA_BYTES = 16 * 1024 * 1024
 _MAX_MEMBERS = 10_000
 
@@ -25,11 +26,19 @@ class AuditBundleError(ValueError):
 
 def canonical_manifest(manifest: dict[str, Any]) -> bytes:
     unsigned = dict(manifest)
-    unsigned.pop("signature", None)
-    if unsigned.get("schema") != EXPORT_SCHEMA:
+    schema = unsigned.get("schema")
+    if schema == EXPORT_SCHEMA:
+        unsigned.pop("signature", None)
+    elif schema == EXPORT_SCHEMA_V2:
+        signature = unsigned.get("signature")
+        if not isinstance(signature, dict) or signature.get("algorithm") != "ml-dsa-65":
+            raise AuditBundleError("unsupported v2 manifest signature algorithm")
+        unsigned["signature"] = {k: v for k, v in signature.items() if k != "value"}
+    else:
         raise AuditBundleError("unsupported audit export schema")
     return (
-        _MANIFEST_PREFIX
+        schema
+        + "\0"
         + json.dumps(
             unsigned,
             sort_keys=True,
@@ -58,16 +67,18 @@ def _read_small(archive: tarfile.TarFile, name: str) -> bytes:
     return handle.read()
 
 
-def verify_bundle(
-    path: Path, *, expected_signer_fpr: str | None = None
-) -> dict[str, Any]:
-    """Verify member digests and the Ed25519-signed manifest without extraction."""
+def _open_bundle(path: Path) -> tarfile.TarFile:
     try:
-        archive = tarfile.open(path, "r:gz")
+        return tarfile.open(path, "r:gz")
     except (OSError, tarfile.TarError) as error:
         raise AuditBundleError("not a valid tar.gz audit bundle") from error
 
-    with archive:
+
+def verify_bundle(
+    path: Path, *, expected_signer_fpr: str | None = None
+) -> dict[str, Any]:
+    """Verify member digests and the signed manifest without extraction."""
+    with _open_bundle(path) as archive:
         members = archive.getmembers()
         if len(members) > _MAX_MEMBERS:
             raise AuditBundleError("bundle contains too many members")
@@ -124,7 +135,8 @@ def verify_bundle(
         if not isinstance(signers, list):
             raise AuditBundleError("signers metadata must contain a list")
         signature = manifest.get("signature")
-        if not isinstance(signature, dict) or signature.get("algorithm") != "ed25519":
+        algorithm = "ml-dsa-65" if manifest["schema"] == EXPORT_SCHEMA_V2 else "ed25519"
+        if not isinstance(signature, dict) or signature.get("algorithm") != algorithm:
             raise AuditBundleError("manifest has no supported signature")
         signer_fpr = str(signature.get("signer_fpr") or "")
         if expected_signer_fpr is not None and signer_fpr != expected_signer_fpr:
@@ -146,15 +158,19 @@ def verify_bundle(
             signature_bytes = bytes.fromhex(str(signature["value"]))
         except (KeyError, TypeError, ValueError) as error:
             raise AuditBundleError("manifest signer metadata is malformed") from error
-        if (
-            len(public_key) != 32
-            or hashlib.sha256(public_key).hexdigest() != signer_fpr
-        ):
+        if hashlib.sha256(public_key).hexdigest() != signer_fpr:
             raise AuditBundleError("manifest signer fingerprint is invalid")
         try:
-            Ed25519PublicKey.from_public_bytes(public_key).verify(
+            key_type = (
+                MLDSA65PublicKey if algorithm == "ml-dsa-65" else Ed25519PublicKey
+            )
+            key_type.from_public_bytes(public_key).verify(
                 signature_bytes, manifest_payload
             )
+        except UnsupportedAlgorithm as error:
+            raise AuditBundleError(
+                f"crypto backend does not support {algorithm}"
+            ) from error
         except (InvalidSignature, ValueError) as error:
             raise AuditBundleError("manifest signature is invalid") from error
 
@@ -162,6 +178,7 @@ def verify_bundle(
         "schema": manifest["schema"],
         "created_at": manifest.get("created_at"),
         "signer_fpr": signer_fpr,
+        "signature_algorithm": algorithm,
         "member_count": len(listed),
         "counts": manifest.get("counts", {}),
         "signer_pinned": expected_signer_fpr is not None,

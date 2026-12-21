@@ -520,7 +520,7 @@ rhorizon audit export preuve-audit.tar.gz \
 Le seul format pris en charge est `.tar.gz`. Il contient les mutations, les
 lectures, les archives scellées qui recouvrent la période, les clés publiques
 des signataires, les preuves Merkle et les sceaux, ainsi qu'un manifeste
-Ed25519 qui engage la taille et le SHA-256 de chaque membre. Le fichier final
+signé en Ed25519 (v1) ou ML-DSA-65 (v2) qui engage la taille et le SHA-256 de chaque membre. Le fichier final
 n'apparaît qu'après la fin complète du téléchargement ; `--force` est requis
 pour remplacer un fichier existant.
 

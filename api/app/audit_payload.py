@@ -109,3 +109,27 @@ def audit_row_payload(row: Any) -> str:
             signer_fpr=row.signer_fpr,
         )
     raise ValueError(f"unsupported audit payload version {version}")
+
+
+def audit_mldsa_message(journal: str, previous: str, payload: str) -> str:
+    """Bind the journal and exact predecessor to the canonical row."""
+    return json.dumps(
+        ["rhorizon.audit.ml-dsa-65.v1", journal, previous, payload],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def audit_mcp_payload(*, agent_token_id, backend, hub, decision, detail, **row) -> str:
+    return audit_payload_v2(
+        **row,
+        detail={
+            "agent_token_id": str(UUID(str(agent_token_id)))
+            if agent_token_id is not None
+            else None,
+            "backend": backend,
+            "hub": hub,
+            "decision": decision,
+            "detail": detail,
+        },
+    )

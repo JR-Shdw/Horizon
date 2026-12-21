@@ -6,6 +6,16 @@ cadence; things ship when they're ready.
 
 ## Unreleased
 
+### Upgrade notes and opt-in breaking changes
+
+Standalone installations can upgrade in place with the default policies.
+Verify your PostgreSQL backup before upgrading. No database dump/import or
+cluster CA rotation is required. Older audit verifiers cannot read new
+ML-DSA-65 proofs. In HA, classic-only nodes cannot open hybrid rotation
+envelopes and incompatible TLS peers cannot use renewed ML-DSA-65 certificates.
+Upgrade readers and peers before enabling these options.
+[Upgrade procedure](docs/docs/howto/upgrade.md) · [Procédure en français](docs/fr/INSTALL.md#mise-à-jour)
+
 ### Added
 
 - Add a Claude Code skill for using Horizon credentials through MCP, in
@@ -15,6 +25,17 @@ cadence; things ship when they're ready.
 
 ### Security
 
+- Add independent HA policies for X25519 + ML-KEM-768 rotation envelopes
+  and ML-DSA-65 cluster client and server certificates. Existing clusters
+  keep their X25519 and Ed25519 defaults. Upgrade all nodes before enabling
+  hybrid envelopes or rotating the cluster CA. [HA rollout](docs/docs/howto/high-availability.md#cluster-cryptographic-policy)
+
+- Add opt-in ML-DSA-65 signing for the main and MCP audit logs, read-log
+  checkpoints, verification anchors and export manifests. The default stays
+  `auto`. Upgrade API nodes, key custodians and offline verifiers before
+  enabling `RH_AUDIT_SIGNATURE_ALGORITHM=ml-dsa-65`. The updated CLI verifies
+  both Ed25519 v1 and ML-DSA-65 v2 exports. Keep the trusted fingerprint for
+  each signer. [Audit signing guide](docs/docs/concepts/audit.md#audit-signing-policy)
 - Update `apt` to 3.0.4 in the API and PostgreSQL images for CVE-2026-109518.
 - Update `libxslt` to 1.1.43-r4 in the frontend image for CVE-2026-87636 and
   CVE-2026-9947.

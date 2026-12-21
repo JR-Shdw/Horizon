@@ -26,9 +26,8 @@ fresh node cert (/cluster/join handler) or rotating the CA itself.
 
 Algorithm
 ---------
-Ed25519 -- picked over RSA 4096 for the smaller key + signature
-footprint, deterministic signing, and zero parameter choices (curve,
-padding, hash).
+The configured signature algorithm applies when minting a CA. Client and
+server certificates follow the active issuer throughout its lifetime.
 
 Master-password rotation
 ------------------------
@@ -46,9 +45,16 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.asymmetric.mldsa import (
+    MLDSA65PrivateKey,
+    MLDSA65PublicKey,
+)
 from cryptography.x509.oid import NameOID
 from rhorizon_crypto import DekCipher
 from sqlalchemy import text
@@ -68,6 +74,29 @@ _AAD = b"vault-cluster:ca_key"
 
 _DEFAULT_CN = "rhorizon-cluster"
 _DEFAULT_VALIDITY_DAYS = 365 * 10  # 10 years
+
+
+ClusterPrivateKey = Ed25519PrivateKey | MLDSA65PrivateKey
+ClusterPublicKey = Ed25519PublicKey | MLDSA65PublicKey
+
+
+def _new_leaf_key(issuer_key: ClusterPrivateKey) -> ClusterPrivateKey:
+    # Follow the active CA, including during a staged configuration rollout.
+    if isinstance(issuer_key, MLDSA65PrivateKey):
+        return MLDSA65PrivateKey.generate()
+    return Ed25519PrivateKey.generate()
+
+
+def verify_cluster_certificate(cert: x509.Certificate, ca: x509.Certificate) -> bool:
+    try:
+        if not isinstance(ca.public_key(), ClusterPublicKey) or not isinstance(
+            cert.public_key(), ClusterPublicKey
+        ):
+            return False
+        cert.verify_directly_issued_by(ca)
+        return True
+    except (InvalidSignature, ValueError, TypeError, UnsupportedAlgorithm):
+        return False
 
 
 def _node_cert_validity_days() -> int:
@@ -107,7 +136,7 @@ def mint_cluster_ca(
     common_name: str = _DEFAULT_CN,
     validity_days: int = _DEFAULT_VALIDITY_DAYS,
 ) -> tuple[bytes, bytes, str]:
-    """Generate a fresh Ed25519 self-signed CA.
+    """Generate a fresh cluster self-signed CA.
 
     Returns ``(cert_pem, key_pem, fingerprint_hex)`` :
 
@@ -119,7 +148,11 @@ def mint_cluster_ca(
       cert, lowercase hex (no colons). The cert fingerprint is the trust
       anchor advertised to joiners.
     """
-    private_key = Ed25519PrivateKey.generate()
+    private_key = (
+        MLDSA65PrivateKey.generate()
+        if settings.cluster_ca_algorithm == "ml-dsa-65"
+        else Ed25519PrivateKey.generate()
+    )
     public_key = private_key.public_key()
 
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
@@ -151,7 +184,7 @@ def mint_cluster_ca(
             x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False
         )
     )
-    # Ed25519 ignores the hash parameter ; cryptography requires None.
+    # Both supported algorithms require algorithm=None.
     cert = builder.sign(private_key=private_key, algorithm=None)
 
     cert_pem = cert.public_bytes(serialization.Encoding.PEM)
@@ -263,17 +296,13 @@ async def load_cluster_ca_cert(session: AsyncSession) -> bytes | None:
 def verify_signed_by_ca(cert_pem: bytes, ca_cert_pem: bytes) -> bool:
     """True iff ``cert_pem``'s signature verifies under ``ca_cert_pem``'s key.
 
-    Pure check (no web-layer deps), Ed25519 only (the cluster CA is Ed25519).
+    Checks the issuer name and signature using the stored CA certificate.
     The renewal loop uses it to refuse a refreshed cert that is not issued by the
     cluster CA it already trusts.
     """
     cert = x509.load_pem_x509_certificate(cert_pem)
     ca = x509.load_pem_x509_certificate(ca_cert_pem)
-    try:
-        ca.public_key().verify(cert.signature, cert.tbs_certificate_bytes)
-        return True
-    except InvalidSignature:
-        return False
+    return verify_cluster_certificate(cert, ca)
 
 
 async def is_initialised(session: AsyncSession) -> bool:
@@ -336,11 +365,11 @@ def parse_cert(cert_pem: bytes) -> x509.Certificate:
     return x509.load_pem_x509_certificate(cert_pem)
 
 
-def parse_key(key_pem: bytes) -> Ed25519PrivateKey:
+def parse_key(key_pem: bytes) -> ClusterPrivateKey:
     """Convenience wrapper used when issuing node certs."""
     key = serialization.load_pem_private_key(key_pem, password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ClusterCaError("cluster CA key is not Ed25519")
+    if not isinstance(key, ClusterPrivateKey):
+        raise ClusterCaError("unsupported cluster signing key")
     return key
 
 
@@ -351,7 +380,7 @@ def sign_node_cert(
     source_ip: str,
     validity_days: int | None = None,
 ) -> tuple[bytes, bytes]:
-    """Mint a fresh Ed25519 node keypair + sign it with the cluster CA.
+    """Mint a fresh cluster node keypair + sign it with the cluster CA.
 
     Returns ``(cert_pem, key_pem)`` :
 
@@ -379,7 +408,7 @@ def sign_node_cert(
     time -- this just keeps the binding visible inside the cert too).
 
     Raises :class:`ClusterCaError` if the CA key parses as anything
-    other than Ed25519, or if ``source_ip`` is not a valid IPv4/IPv6
+    unsupported, or if ``source_ip`` is not a valid IPv4/IPv6
     literal. ``node_uuid`` is treated as opaque text -- callers
     enforce format upstream.
     """
@@ -397,7 +426,7 @@ def sign_node_cert(
     ca_cert = parse_cert(ca_cert_pem)
     ca_key = parse_key(ca_key_pem)
 
-    node_private_key = Ed25519PrivateKey.generate()
+    node_private_key = _new_leaf_key(ca_key)
     node_public_key = node_private_key.public_key()
 
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, node_uuid)])
@@ -446,7 +475,7 @@ def sign_node_cert(
             critical=False,
         )
     )
-    # Ed25519 ignores the hash parameter ; cryptography requires None.
+    # Both supported algorithms require algorithm=None.
     node_cert = builder.sign(private_key=ca_key, algorithm=None)
 
     cert_pem = node_cert.public_bytes(serialization.Encoding.PEM)
@@ -489,7 +518,7 @@ def sign_server_cert(
     san_dns: list[str],
     validity_days: int | None = None,
 ) -> tuple[bytes, bytes]:
-    """Mint a fresh Ed25519 server keypair + sign it with the cluster CA.
+    """Mint a fresh cluster server keypair + sign it with the cluster CA.
 
     primitive. Returns ``(cert_pem, key_pem)`` PEM
     pair :
@@ -558,7 +587,7 @@ def sign_server_cert(
     ca_cert = parse_cert(ca_cert_pem)
     ca_key = parse_key(ca_key_pem)
 
-    server_private_key = Ed25519PrivateKey.generate()
+    server_private_key = _new_leaf_key(ca_key)
     server_public_key = server_private_key.public_key()
 
     cn = san_dns[0] if san_dns else san_ips[0]
@@ -708,7 +737,7 @@ async def rotate_cluster_ca(
     2. Verify no prior rotation is still in grace
        (``ClusterCaRotationInGraceError`` if ``cluster_ca_cert_prev``
        row exists).
-    3. Mint a fresh Ed25519 CA (``mint_cluster_ca``) -- pure compute,
+    3. Mint a fresh cluster CA (``mint_cluster_ca``) -- pure compute,
        no DB side effect.
     4. INSERT ``cluster_ca_cert_prev = <current cert>`` + INSERT
        ``cluster_ca_rotated_at = <NOW ISO8601>`` + UPDATE

@@ -134,6 +134,9 @@ services:
       # node_uuid_data is a named volume, so node identity and certificates
       # survive container replacement. The HA preflight verifies this claim.
       RH_CLUSTER_IDENTITY_PERSISTENT: "true"
+      RH_AUDIT_SIGNATURE_ALGORITHM: "${RH_AUDIT_SIGNATURE_ALGORITHM:-${RHORIZON_AUDIT_SIGNATURE_ALGORITHM:-auto}}"
+      RH_CLUSTER_CA_ALGORITHM: "${RH_CLUSTER_CA_ALGORITHM:-${RHORIZON_CLUSTER_CA_ALGORITHM:-ed25519}}"
+      RH_CLUSTER_REKEY_ALGORITHM: "${RH_CLUSTER_REKEY_ALGORITHM:-${RHORIZON_CLUSTER_REKEY_ALGORITHM:-x25519}}"
       RH_MEMORY_LOCK_MODE: "${RH_MEMORY_LOCK_MODE:-${RHORIZON_MEMORY_LOCK_MODE:-best-effort}}"
       # Containers cannot reliably inspect the host swap backing device.
       RH_SWAP_PROTECTION: "${RH_SWAP_PROTECTION:-${RHORIZON_SWAP_PROTECTION:-unknown}}"

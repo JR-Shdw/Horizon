@@ -79,6 +79,7 @@ _OPS = frozenset(
         "secret_reencrypt",
         "audit_sign",
         "audit_sign_identity",
+        "audit_mldsa65",
         "audit_sign_raw",
         "ha_wrap_encrypt",
         "ha_wrap_decrypt",
@@ -1016,6 +1017,8 @@ class MasterRpcServer:
             payload = args["payload"]
             prev = args.get("prev_signature", "")
             return self.vault._audit_sign_local(payload, prev)
+        if op == "audit_mldsa65":
+            return self.vault._audit_mldsa65_local(args.get("message"))
         if op == "audit_sign_identity":
             payload = args["payload"]
             prev = args.get("prev_signature", "")

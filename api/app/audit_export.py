@@ -20,13 +20,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .audit_archive import archive_file_paths, latest_prune_anchor
-from .audit_identity import resolve_signer_fpr
+from .audit_identity import AuditEvidenceSigner
 from .audit_lite_archive import archive_path as lite_archive_path
 from .audit_mtree import canonical_lite_row
-from .vault_state import vault
 
 EXPORT_SCHEMA = "rhorizon.audit_evidence_export.v1"
-_MANIFEST_PREFIX = EXPORT_SCHEMA + "\0"
+EXPORT_SCHEMA_V2 = "rhorizon.audit_evidence_export.v2"
 _BATCH_SIZE = 512
 
 
@@ -39,10 +38,17 @@ def _utc_iso(value: datetime) -> str:
 def canonical_export_manifest(manifest: dict[str, Any]) -> str:
     """Canonical, domain-separated payload covered by the export signature."""
     unsigned = dict(manifest)
-    unsigned.pop("signature", None)
-    if unsigned.get("schema") != EXPORT_SCHEMA:
+    schema = unsigned.get("schema")
+    if schema == EXPORT_SCHEMA:
+        unsigned.pop("signature", None)
+    elif schema == EXPORT_SCHEMA_V2:
+        signature = unsigned.get("signature")
+        if not isinstance(signature, dict) or signature.get("algorithm") != "ml-dsa-65":
+            raise ValueError("unsupported v2 manifest signature algorithm")
+        unsigned["signature"] = {k: v for k, v in signature.items() if k != "value"}
+    else:
         raise ValueError("unsupported audit export schema")
-    return _MANIFEST_PREFIX + json.dumps(
+    return (schema + "\0") + json.dumps(
         unsigned,
         sort_keys=True,
         separators=(",", ":"),
@@ -288,9 +294,8 @@ async def create_evidence_bundle(
     """Create one signed, bounded-memory tar.gz bundle under ``audit_dir``."""
     if since is not None and since >= until:
         raise ValueError("since must be earlier than until")
-    signer_fpr = await resolve_signer_fpr(db)
-    if signer_fpr is None:
-        raise RuntimeError("audit Ed25519 identity is not provisioned")
+    signer = await AuditEvidenceSigner.load(db)
+    signer_fpr = signer.fingerprint
 
     audit_dir.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".audit-export-", dir=audit_dir))
@@ -395,7 +400,9 @@ async def create_evidence_bundle(
 
         created_at = datetime.now(timezone.utc)
         manifest: dict[str, Any] = {
-            "schema": EXPORT_SCHEMA,
+            "schema": EXPORT_SCHEMA_V2
+            if signer.algorithm == "ml-dsa-65"
+            else EXPORT_SCHEMA,
             "created_at": _utc_iso(created_at),
             "requested_by": requested_by,
             "range": {
@@ -412,13 +419,13 @@ async def create_evidence_bundle(
             "source_verification": verification,
             "members": members,
             "signature": {
-                "algorithm": "ed25519",
+                "algorithm": signer.algorithm,
                 "signer_fpr": signer_fpr,
                 "value": "",
             },
         }
-        manifest["signature"]["value"] = await vault.audit_sign_identity(
-            canonical_export_manifest(manifest), ""
+        manifest["signature"]["value"] = await signer.sign(
+            canonical_export_manifest(manifest)
         )
         manifest_path = work / "manifest.json"
         _write_json(manifest_path, manifest)

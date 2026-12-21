@@ -20,6 +20,7 @@ chacha20poly1305 = "0.10"
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
 curve25519-dalek = { version = "5.1", features = ["zeroize"] }
 ed25519-dalek = { version = "3", features = ["zeroize"] }
+fips204 = { version = "0.5.1", default-features = false, features = ["ml-dsa-65", "default-rng"] }
 ghash = { version = "0.5", features = ["zeroize"] }
 hmac = "0.12"
 hkdf = "0.12"

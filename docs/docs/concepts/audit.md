@@ -55,46 +55,67 @@ checkpoint (under a minute by default) are not yet anchored, and
 checkpointed is as tamper-evident as the mutation chain, because its evidence
 *is* an entry in that chain.
 
-Each entry signs the previous - modifying or deleting any single row breaks
-the chain for everything that follows. Entries are signed with **Ed25519 by
-default**; HMAC-SHA512 is the fallback and is what pre-Ed25519 rows carry.
-Each row records which was used, so verification dispatches per entry.
+## Audit signing policy
+
+Each signed row binds its predecessor. The main and MCP journals record the
+algorithm and signer fingerprint on each row, so a change of policy can take
+effect on the next write. Read-log Merkle checkpoints are signed main-journal
+entries.
+
+| `RH_AUDIT_SIGNATURE_ALGORITHM` | New signed rows | New verification anchors and export manifests |
+|---|---|---|
+| `auto` (default) | Ed25519 when available, with HMAC-SHA512 fallback | Ed25519, format v1 |
+| `ed25519` | Ed25519 required | Ed25519, format v1 |
+| `ml-dsa-65` | ML-DSA-65 required | ML-DSA-65, format v2 |
+
+When a required signer is unavailable, the signing operation fails. Events
+recorded while the vault is sealed retain the existing `unsigned` marker.
+Existing installations can keep `auto` without operator or end-user action.
+
+To enable ML-DSA-65:
+
+1. Upgrade every API node, key custodian and offline audit verifier. Keep the
+   trusted Ed25519 fingerprint for historical exports.
+2. Set `RH_AUDIT_SIGNATURE_ALGORITHM=ml-dsa-65` on all API instances, or set
+   `api.auditSignatureAlgorithm` in Helm, and restart the API instances.
+3. With the vault unsealed, run a full verification at
+   `/api/v1/vault/audit/verify`. Check that `verification_anchor.sig_alg` is
+   `ml-dsa-65`. Provide auditors with the new signer fingerprint through a
+   trusted channel for use with `rhorizon audit verify-export --trusted-signer`.
+
+Switching back to `auto` changes future signatures. Keep compatible verifiers
+and historical public keys for as long as the evidence must be readable.
 
 ## Schema
 
 ```sql
 CREATE TABLE vault_audit (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    timestamp   TIMESTAMPTZ DEFAULT NOW(),
+    timestamp   TIMESTAMPTZ DEFAULT clock_timestamp(),
     actor       TEXT NOT NULL,           -- token name, username, or service identity
     action      TEXT NOT NULL,           -- e.g. create_secret, unseal
     target      TEXT,                    -- secret/token name, etc.
     detail      JSONB,                   -- per-action context
-    ip_address  INET,
-    signature   BYTEA,                   -- signature over the chain
-    prev_signature BYTEA,                -- previous entry's signature
-    sig_alg     TEXT NOT NULL DEFAULT 'hmac',  -- 'ed25519' | 'hmac'
-    signer_fpr  TEXT                     -- which signing identity produced it
+    ip_address  TEXT,
+    signature   TEXT NOT NULL,           -- hex signature or 'unsigned'
+    key_epoch   INT NOT NULL DEFAULT 0,
+    sig_alg     TEXT NOT NULL DEFAULT 'hmac',  -- 'ed25519' | 'ml-dsa-65' | 'hmac'
+    signer_fpr  TEXT,                    -- fingerprint for public-key signatures
+    payload_version SMALLINT NOT NULL DEFAULT 1
 );
 ```
 
 ## Chain construction
 
-Both algorithms cover the same versioned payload and previous signature, so
-the linkage property is identical; only the signing primitive differs. Current
-v2 rows cover `id`, `timestamp`, `actor`, `action`, `target`, `detail`,
-`ip_address`, `key_epoch`, `sig_alg`, and `signer_fpr`. Historical v1 rows keep
-their original actor/action/target/detail payload for backward verification.
+Current v2 mutation rows cover `id`, `timestamp`, `actor`, `action`, `target`,
+`detail`, `ip_address`, `key_epoch`, `sig_alg` and `signer_fpr`. Historical v1
+rows keep their original actor/action/target/detail payload.
 
-```
-payload_n  = canonical_json(all signed v2 row fields)
-preimage_n = sig_{n-1} || payload_n
-
-sig_n = Ed25519(audit_seed, preimage_n)        # default
-sig_n = HMAC-SHA512(audit_key, preimage_n)     # fallback / legacy rows
-```
-
-`sig_0` (first entry ever) hashes an empty `prev_signature`.
+Ed25519 and HMAC-SHA512 sign the previous signature concatenated with the
+row payload. ML-DSA-65 signs a JSON array containing the domain
+`rhorizon.audit.ml-dsa-65.v1`, the journal name (`main` or `mcp`), the
+previous signature and the canonical row payload. The first signed row in
+each journal uses an empty previous signature.
 
 **Which one is my chain actually using?** Don't infer it - every row records
 its own `sig_alg`, and a vault that predates the Ed25519 migration keeps HMAC
@@ -230,7 +251,7 @@ rhorizon audit verify-export evidence.tar.gz \
 
 The bundle contains canonical live mutation and read JSONL, any sealed archive
 that overlaps the requested range, public signer metadata, verification
-anchors, and both archive-seal lineages. Its Ed25519-signed manifest commits
+anchors, and both archive-seal lineages. Its manifest, signed with Ed25519 (v1) or ML-DSA-65 (v2), commits
 the exact path, size, and SHA-256 digest of every member. `verify-export` reads
 the archive without extracting it, rejects unsafe or unlisted members, checks
 all member digests, checks the public-key fingerprint, and verifies the

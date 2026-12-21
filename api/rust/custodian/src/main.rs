@@ -1481,6 +1481,20 @@ fn dispatch_operation(
                 .map(hex::encode)
                 .map(Value::String)
         }
+        "audit_mldsa65" => {
+            if sealed {
+                return Err("vault sealed".into());
+            }
+            let message = arguments
+                .get("message")
+                .map(|v| v.as_str().ok_or("invalid ML-DSA audit message"))
+                .transpose()?;
+            state
+                .runtime
+                .audit_mldsa65(message)
+                .map(hex::encode)
+                .map(Value::String)
+        }
         "audit_sign_identity" => {
             if sealed {
                 return Err("vault sealed".to_string());
@@ -2897,6 +2911,17 @@ mod tests {
                 .expect("reference audit")
             )))
         );
+        let public = dispatch_operation(&coordinator, false, "audit_mldsa65", &json!({}))
+            .expect("ML-DSA audit public key");
+        assert_eq!(public.as_str().unwrap().len(), 1952 * 2);
+        let signature = dispatch_operation(
+            &coordinator,
+            false,
+            "audit_mldsa65",
+            &json!({"message": "audit"}),
+        )
+        .expect("ML-DSA audit signature");
+        assert_eq!(signature.as_str().unwrap().len(), 3309 * 2);
         let encrypted = dispatch_operation(
             &coordinator,
             false,

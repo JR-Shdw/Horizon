@@ -13,11 +13,10 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .audit_identity import resolve_signer_fpr
-from .crypto import verify_audit_ed25519
-from .vault_state import vault
+from .audit_identity import AuditEvidenceSigner, fingerprint, verify_audit_proof
 
 ANCHOR_SCHEMA = "rhorizon.audit_verification_anchor.v1"
+ANCHOR_SCHEMA_V2 = "rhorizon.audit_verification_anchor.v2"
 LEGACY_ADOPTION_SCHEMA = "rhorizon.audit_legacy_adoption.v1"
 MAX_LEGACY_ADOPTED_ROWS = 1024
 
@@ -30,10 +29,14 @@ def _utc_iso(value: datetime) -> str:
 
 def canonical_anchor_payload(payload: dict[str, Any]) -> str:
     """Canonical, domain-separated bytes covered by the anchor signature."""
-    if payload.get("schema") != ANCHOR_SCHEMA:
+    schema = payload.get("schema")
+    if schema == ANCHOR_SCHEMA_V2:
+        if payload.get("sig_alg") != "ml-dsa-65":
+            raise ValueError("unsupported audit verification anchor signature")
+    elif schema != ANCHOR_SCHEMA or "sig_alg" in payload:
         raise ValueError("unsupported audit verification anchor schema")
     return (
-        ANCHOR_SCHEMA
+        schema
         + "\0"
         + json.dumps(
             payload,
@@ -200,25 +203,23 @@ async def create_verification_anchor(
     verification_mode: str = "full",
 ) -> dict[str, Any]:
     """Sign and persist a receipt for one clean, stable full verification."""
-    signer_fpr = await resolve_signer_fpr(db)
-    if signer_fpr is None:
-        raise RuntimeError("audit Ed25519 identity is not provisioned")
+    signer = await AuditEvidenceSigner.load(db)
 
     anchor_id = uuid4()
     completed_at = datetime.now(timezone.utc)
     payload = build_anchor_payload(
         anchor_id=anchor_id,
         completed_at=completed_at,
-        signer_fpr=signer_fpr,
+        signer_fpr=signer.fingerprint,
         result=result,
         legacy_adoption=legacy_adoption,
         verification_mode=verification_mode,
     )
-    return await _persist_verification_anchor(db, payload)
+    return await _persist_verification_anchor(db, payload, signer)
 
 
 async def _persist_verification_anchor(
-    db: AsyncSession, payload: dict[str, Any]
+    db: AsyncSession, payload: dict[str, Any], signer: AuditEvidenceSigner
 ) -> dict[str, Any]:
     """Sign and persist a fully constructed anchor payload."""
     anchor_id = UUID(str(payload["id"]))
@@ -226,7 +227,9 @@ async def _persist_verification_anchor(
         str(payload["completed_at"]).replace("Z", "+00:00")
     )
     signer_fpr = str(payload["signer_fpr"])
-    signature = await vault.audit_sign_identity(canonical_anchor_payload(payload), "")
+    if signer.algorithm == "ml-dsa-65":
+        payload = {**payload, "schema": ANCHOR_SCHEMA_V2, "sig_alg": signer.algorithm}
+    signature = await signer.sign(canonical_anchor_payload(payload))
     await db.execute(
         text("""
             INSERT INTO vault_audit_verification_anchors
@@ -268,16 +271,14 @@ async def adopt_verification_candidate(
     if candidate_payload.get("verification_mode") != "legacy_candidate":
         raise ValueError("verification anchor is not a legacy candidate")
     rows = validate_legacy_adoption(candidate_payload.get("legacy_adoption"))
-    signer_fpr = await resolve_signer_fpr(db)
-    if signer_fpr is None:
-        raise RuntimeError("audit Ed25519 identity is not provisioned")
+    signer = await AuditEvidenceSigner.load(db)
     anchor_id = uuid4()
     completed_at = datetime.now(timezone.utc)
     payload = {
         "schema": ANCHOR_SCHEMA,
         "id": str(anchor_id),
         "completed_at": _utc_iso(completed_at),
-        "signer_fpr": signer_fpr,
+        "signer_fpr": signer.fingerprint,
         "verification_mode": "legacy_adopted",
         "verifier_version": 1,
         "main": candidate_payload["main"],
@@ -291,7 +292,7 @@ async def adopt_verification_candidate(
             "unsigned_rows": rows,
         },
     }
-    return await _persist_verification_anchor(db, payload)
+    return await _persist_verification_anchor(db, payload, signer)
 
 
 def _authenticated_anchor(row: Any) -> dict[str, Any] | None:
@@ -306,10 +307,11 @@ def _authenticated_anchor(row: Any) -> dict[str, Any] | None:
             and payload.get("completed_at") == _utc_iso(row.completed_at)
             and payload.get("signer_fpr") == row.signer_fpr
         )
-        signed = row.public_key is not None and verify_audit_ed25519(
-            bytes(row.public_key),
+        public_key = bytes(row.public_key) if row.public_key is not None else b""
+        signed = fingerprint(public_key) == row.signer_fpr and verify_audit_proof(
+            payload.get("sig_alg", "ed25519"),
+            public_key,
             canonical_anchor_payload(payload),
-            "",
             row.signature,
         )
     except (TypeError, ValueError):

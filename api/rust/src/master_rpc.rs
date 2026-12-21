@@ -917,6 +917,15 @@ fn dispatch(state: &MasterRpcState, op: &str, args: &Value) -> Result<String, St
                 .unwrap_or("");
             audit_hmac_op(state.key.as_slice(), &state.audit_enc()?, payload, prev)
         }
+        "audit_mldsa65" => {
+            let message = args
+                .get("message")
+                .map(|v| v.as_str().ok_or("invalid ML-DSA audit message"))
+                .transpose()?;
+            let seed_enc = require_optional_slot(&state.audit_seed_enc, "audit_seed")?;
+            let seed = aes_gcm_decrypt_aad_locked(state.key.as_slice(), &seed_enc, &[])?;
+            rhorizon_custody_core::operations::audit_mldsa65(&seed.data, message).map(hex::encode)
+        }
         // Audit chain Ed25519 signing on behalf of a follower. Same message as
         // `audit_sign` (prev_signature || payload) but signed with the per-node
         // Ed25519 identity seed instead of the symmetric audit_key. The seed is
@@ -1489,6 +1498,22 @@ mod tests {
         mac.update(chained.as_bytes());
         let expected = hex::encode(mac.finalize().into_bytes());
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn delegated_audit_mldsa65_uses_installed_identity() {
+        let (state, _, _, _) = fixture();
+        assert!(dispatch(&state, "audit_mldsa65", &json!({})).is_err());
+        let seed = [0x07; 32];
+        *state.audit_seed_enc.lock().unwrap() =
+            Some(enc_aad(state.key.as_slice(), &seed, &[]).unwrap());
+        let public = hex::decode(dispatch(&state, "audit_mldsa65", &json!({})).unwrap()).unwrap();
+        let sig = dispatch(&state, "audit_mldsa65", &json!({"message": "audit-é"})).unwrap();
+        assert!(crate::verify_ml_dsa(
+            &public,
+            "audit-é".as_bytes(),
+            &hex::decode(sig).unwrap()
+        ));
     }
 
     #[test]

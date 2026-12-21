@@ -917,7 +917,7 @@ async def unseal(
                 import logging
 
                 logging.getLogger("rhorizon.audit_identity").warning(
-                    "audit identity bootstrap failed at unseal; chain stays hmac",
+                    "audit identity bootstrap failed at unseal",
                     exc_info=True,
                 )
 
@@ -1188,7 +1188,7 @@ async def unseal(
             import logging
 
             logging.getLogger("rhorizon.audit_identity").warning(
-                "audit identity bootstrap failed at unseal; chain stays hmac",
+                "audit identity bootstrap failed at unseal",
                 exc_info=True,
             )
 

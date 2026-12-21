@@ -756,6 +756,7 @@ dependencies = [
  "crypto_box",
  "curve25519-dalek",
  "ed25519-dalek",
+ "fips204",
  "ghash",
  "hex",
  "hkdf",

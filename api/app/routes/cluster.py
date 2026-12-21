@@ -130,7 +130,7 @@ async def cluster_init(
     2. Generate ``ha_password`` and persist via :mod:`api.app.ha_password`
        (AES-GCM-wrapped under ``ha_wrap_key`` + AAD).
     3. Mint the cluster CA and persist via :mod:`api.app.cluster_ca`
-       (Ed25519 self-signed, 10y validity).
+       (configured signature algorithm, 10y validity).
     4. INSERT ``primary_uuid`` (this node's UUID) + ``primary_since``.
     5. ``log_action(cluster_init)`` -- captures actor, cluster_id, and
        CA fingerprint. Plaintext ha_password is never logged.
@@ -180,7 +180,7 @@ async def cluster_init(
 
         # Step 3 : mint + persist the cluster CA. The mint is inside the
         # try block so a cryptography-level failure (entropy starvation,
-        # Ed25519 backend missing) rolls back the cluster_id and
+        # signing backend missing) rolls back the cluster_id and
         # ha_password rows + clears the RAM cache.
         cert_pem, key_pem, ca_fingerprint = cluster_ca.mint_cluster_ca(
             common_name=body.cluster_name
@@ -248,6 +248,7 @@ async def cluster_init(
                 "primary_uuid": primary_uuid,
                 "ca_fingerprint": ca_fingerprint,
                 "primary_cert_fingerprint": primary_cert_fingerprint,
+                "ca_algorithm": settings.cluster_ca_algorithm,
             },
             ip_address=client_ip,
         )
@@ -1007,7 +1008,7 @@ async def cluster_join(
       what the joiner supplies.
     - 503 : not the master worker.
 
-    On success, mints a fresh Ed25519 keypair, signs the cert with the
+    On success, mints a fresh node keypair, signs the cert with the
     cluster CA, wraps the private key under HKDF(ha_password,
     info="cluster-node-key-wrap:<uuid>"), persists one row in
     ``vault_cluster_nodes`` with ``ha_state='joining'`` and a

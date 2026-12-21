@@ -1498,7 +1498,7 @@ def audit_verify_export(
     trusted_signer: str | None = typer.Option(
         None,
         "--trusted-signer",
-        help="Previously pinned Ed25519 public-key fingerprint.",
+        help="Previously pinned audit signer public-key fingerprint.",
     ),
 ):
     """Verify an exported bundle offline without contacting the vault."""
@@ -1510,7 +1510,7 @@ def audit_verify_export(
         print(f"[FAIL] Audit evidence bundle: {error}", file=sys.stderr)
         raise typer.Exit(2) from error
     print(f"[OK] Bundle signature and {result['member_count']} member digests intact")
-    print(f"Signer: {result['signer_fpr']}")
+    print(f"Signer: {result['signer_fpr']} ({result['signature_algorithm']})")
     counts = result.get("counts") or {}
     print(
         "Rows: "

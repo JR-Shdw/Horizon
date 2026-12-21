@@ -73,6 +73,9 @@ api:
   # only for backwards compatibility; size production deployments from the DB
   # pool and workload (a common starting point is 2-4x the pool per worker).
   maxConcurrentRequests: 0
+  auditSignatureAlgorithm: auto
+  clusterCaAlgorithm: ed25519
+  clusterRekeyAlgorithm: x25519
   # best-effort: continue with zeroize-only buffers if mlock is unavailable;
   # swapProtection decides whether that state is a warning. required: fail
   # closed on the first lock failure.

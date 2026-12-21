@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
@@ -32,11 +33,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 from cryptography.x509.oid import NameOID
-from rhorizon_crypto import secure_zero
+from rhorizon_crypto import secure_zero, verify_ml_dsa
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .cluster_rpc import CustodianRpcClient
+from .config import settings
+from .crypto import verify_audit_ed25519
 from .vault_state import VaultSealedError, vault
 
 log = logging.getLogger("rhorizon.audit_identity")
@@ -46,12 +49,85 @@ _PUB_KEY = "audit_identity_pub"  # vault_config: raw 32-byte pubkey hex
 
 
 def fingerprint(public_key: bytes) -> str:
-    """Signer fingerprint = SHA-256 hex of the raw Ed25519 public key.
+    """Signer fingerprint = SHA-256 hex of the raw public key.
 
     Matches ``vault_state.audit_identity_fpr`` and the ``vault_audit.signer_fpr``
     tag / ``vault_audit_signer_certs.fingerprint`` key.
     """
     return hashlib.sha256(public_key).hexdigest()
+
+
+def verify_audit_proof(
+    algorithm: str, public_key: bytes, message: str, signature: str
+) -> bool:
+    if algorithm == "ed25519":
+        return verify_audit_ed25519(public_key, message, "", signature)
+    if algorithm == "ml-dsa-65":
+        try:
+            raw = bytes.fromhex(signature)
+        except (TypeError, ValueError):
+            return False
+        return raw.hex() == signature and verify_ml_dsa(
+            public_key, message.encode(), raw
+        )
+    return False
+
+
+@dataclass(frozen=True)
+class AuditEvidenceSigner:
+    """Select the evidence key once and check its signature before publication."""
+
+    algorithm: str
+    public_key: bytes
+
+    @property
+    def fingerprint(self) -> str:
+        return fingerprint(self.public_key)
+
+    @classmethod
+    async def load(cls, db: AsyncSession) -> AuditEvidenceSigner:
+        algorithm = settings.audit_signature_algorithm
+        if algorithm == "ml-dsa-65":
+            public = bytes.fromhex(await vault.audit_mldsa65())
+            fpr = fingerprint(public)
+            await db.execute(
+                text(
+                    "INSERT INTO vault_audit_signer_certs (fingerprint, public_key) "
+                    "VALUES (:fpr, :pk) ON CONFLICT (fingerprint) DO NOTHING"
+                ),
+                {"fpr": fpr, "pk": public},
+            )
+        else:
+            algorithm = "ed25519"
+            fpr = await resolve_signer_fpr(db)
+            if fpr is None:
+                raise RuntimeError("audit Ed25519 identity is not provisioned")
+
+        key = (
+            await db.execute(
+                text(
+                    "SELECT public_key FROM vault_audit_signer_certs "
+                    "WHERE fingerprint = :fpr"
+                ),
+                {"fpr": fpr},
+            )
+        ).scalar_one_or_none()
+        if key is None or fingerprint(bytes(key)) != fpr:
+            raise RuntimeError(
+                "audit signer is absent from public registry or mismatched"
+            )
+        return cls(algorithm, bytes(key))
+
+    async def sign(self, message: str) -> str:
+        if self.algorithm == "ml-dsa-65":
+            signature = await vault.audit_mldsa65(message)
+        elif self.algorithm == "ed25519":
+            signature = await vault.audit_sign_identity(message, "")
+        else:
+            raise ValueError("unsupported audit signature algorithm")
+        if not verify_audit_proof(self.algorithm, self.public_key, message, signature):
+            raise ValueError("audit signature does not match the selected signer")
+        return signature
 
 
 async def resolve_signer_fpr(db: AsyncSession) -> str | None:

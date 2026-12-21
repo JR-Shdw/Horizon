@@ -111,6 +111,29 @@ fn audit_message(
     Ok(chained)
 }
 
+/// Derive an algorithm-specific seed inside custody. The existing wrapped
+/// identity can be restored or rewrapped without changing either public key.
+pub fn audit_mldsa65(seed: &[u8], message: Option<&str>) -> Result<Vec<u8>, String> {
+    use fips204::ml_dsa_65::KG;
+    use fips204::traits::{KeyGen, SerDes, Signer};
+
+    if seed.len() != ED25519_SEED_BYTES {
+        return Err("invalid audit identity seed length".into());
+    }
+    let mut xi = zeroize::Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha512>::new(None, seed)
+        .expand(b"rhorizon.audit.ml-dsa-65.seed.v1", xi.as_mut())
+        .map_err(|_| "audit signing key derivation failed")?;
+    let (pk, sk) = KG::keygen_from_seed(&xi);
+    match message {
+        Some(message) => sk
+            .try_sign(message.as_bytes(), &[])
+            .map(|signature| signature.to_vec())
+            .map_err(|e| format!("ML-DSA-65 audit signing failed: {e}")),
+        None => Ok(pk.into_bytes().to_vec()),
+    }
+}
+
 pub fn audit_ed25519_public_key(seed: &[u8]) -> Result<[u8; ED25519_SEED_BYTES], String> {
     if seed.len() != ED25519_SEED_BYTES {
         return Err(format!("audit_seed must be {ED25519_SEED_BYTES} bytes"));

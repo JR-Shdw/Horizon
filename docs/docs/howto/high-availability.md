@@ -82,6 +82,63 @@ topology-free summary to MCP clients and deliberately skips the active mTLS
 request. The K7 harness remains the release proof for node loss, pressure and
 convergence; the dashboard is an observation surface, not a chaos test.
 
+## Cluster cryptographic policy
+
+The HA key-rotation envelope and the cluster certificate authority (CA) have
+independent settings. Existing deployments start with X25519 envelopes and
+Ed25519 certificates. End users keep their current credentials. A cluster
+operator enables each change separately.
+
+### Rotation envelopes
+
+1. Roll out the updated API and Rust extension to every node with
+   `RH_CLUSTER_REKEY_ALGORITHM=x25519`. Startup applies the additive SQL
+   schema. Each unsealed node advertises its hybrid recipient key and signs
+   it with its cluster identity.
+2. Check that the following query returns no expected members. Investigate
+   missing or offline nodes before the next rotation.
+
+   ```sql
+   SELECT node_uuid, ha_state FROM vault_cluster_nodes
+   WHERE ha_state <> 'evicted'
+     AND (rekey_pub_hybrid IS NULL OR rekey_attestation->>'fingerprint'
+          IS DISTINCT FROM cert_fingerprint);
+   ```
+
+3. Set `RH_CLUSTER_REKEY_ALGORITHM=x25519-ml-kem-768` on all nodes and
+   complete the rollout before rotating keys. On the next ordinary master
+   password or DEK-key rotation, each eligible recipient gets a v2 wrap.
+   Hybrid mode rejects classic envelopes and skips recipients without a valid
+   signed hybrid key. A node left behind is quarantined by the generation
+   fence. Emergency rotations retain their existing manual unseal procedure.
+4. Check readiness and the active key generation on every node after the
+   rotation. Upgraded readers in the default mode also accept v2 during
+   transition. Returning to X25519 for future rotations requires a coordinated
+   policy change. Keep the upgraded readers until all pending v2 wraps are consumed.
+
+### Cluster certificates
+
+1. Test the actual API clients, nginx listeners and any external TLS
+   terminators with an ML-DSA-65 client and server certificate in staging.
+   Run `rhorizon cluster preflight` on each staging node with live checks.
+   Include clients that connect to any public listener sharing a cluster-issued
+   server certificate. The signature policy is independent of the TLS key-exchange group.
+2. Set `RH_CLUSTER_CA_ALGORITHM=ml-dsa-65` on all API nodes. A new cluster
+   uses it at initialization. On an existing cluster the current CA continues
+   issuing its original algorithm until an administrator runs
+   `rhorizon cluster rotate-ca`.
+3. Save the current CA before rotation. On rotation, retrieve the new CA with
+   `rhorizon cluster ca-bundle` and check its fingerprint against the rotation
+   result. Distribute both roots to any separately managed trust bundles,
+   including `RH_HA_SERVER_CA_FILE` when it pins the cluster CA. Coordinate this
+   update with certificate renewal on listeners.
+4. Nodes renew their client and server certificates using their existing
+   renewal loop. Verify the served certificates and run live preflight on
+   every node. The API accepts the previous CA until all active nodes renew
+   or the grace window expires (default seven days). Remove the old root from
+   external trust bundles after migration. To return to Ed25519, select it
+   cluster-wide and perform another CA rotation after the grace period closes.
+
 ## Release gate
 
 All edge, API, worker, application HA, database, Database HA and audit states

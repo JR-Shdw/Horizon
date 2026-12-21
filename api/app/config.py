@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026 shdw <horizon@resurgamus.com>
 import ipaddress
 from pathlib import Path
+from typing import Literal
 
 from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, EnvSettingsSource
@@ -144,6 +145,7 @@ class Settings(BaseSettings):
     protected_delete_retention_days: int = (
         365  # 'protected' mode reaper window (no auto-purge if 0)
     )
+    audit_signature_algorithm: Literal["auto", "ed25519", "ml-dsa-65"] = "auto"
     audit_dir: str = "/var/log/rhorizon"  # audit log directory
     audit_lite_checkpoint_enabled: bool = True
     audit_lite_checkpoint_interval_secs: int = 60
@@ -342,6 +344,8 @@ class Settings(BaseSettings):
     # the cert + private key. Mode 0400 on a persistent volume, same volume
     # as node-uuid so the (uuid, ip, cert) triple stays consistent across
     # reboots; lost volume = fresh JOIN.
+    cluster_ca_algorithm: Literal["ed25519", "ml-dsa-65"] = "ed25519"
+    cluster_rekey_algorithm: Literal["x25519", "x25519-ml-kem-768"] = "x25519"
     cluster_node_cert_validity_days: int = 90
     cluster_cert_renewal_threshold_days: int = 30
     cluster_cert_renewal_poll_secs: int = 43200

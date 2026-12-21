@@ -757,7 +757,7 @@ async def _heartbeat_body(db: AsyncSession, node_uuid: str) -> bool:
 async def _publish_rekey_pub(
     db: AsyncSession, node_uuid: str, pub: bytes, commit: bool = True
 ) -> bool:
-    """Publish this node's X25519 rekey pubkey to its membership row.
+    """Publish this node's rekey public keys to its membership row.
 
     Writes only when the stored value differs (``IS DISTINCT FROM``) so the
     per-second heartbeat does not churn the row. Returns True if a write
@@ -765,14 +765,12 @@ async def _publish_rekey_pub(
     (the roll-forward path republishes the regenerated key alongside the row
     teardown in one commit).
     """
-    res = await db.execute(
-        text(
-            "UPDATE vault_cluster_nodes SET rekey_pub = :p "
-            "WHERE node_uuid = :u AND rekey_pub IS DISTINCT FROM :p"
-        ),
-        {"p": pub, "u": node_uuid},
-    )
-    changed = bool(res.rowcount)
+    from .cluster_rekey import advertise_recipient
+
+    hybrid = vs.ensure_hybrid_rekey_keypair()
+    if hybrid is None:
+        return False
+    changed = await advertise_recipient(db, node_uuid, pub, hybrid)
     if changed and commit:
         await db.commit()
     return changed
@@ -807,11 +805,11 @@ async def _rekey_roll_forward_body(db: AsyncSession, node_uuid: str) -> str | No
             log.warning("rekey: publishing rekey_pub failed", exc_info=True)
 
     # 2. Roll forward if our generation lags and a verified envelope is present.
-    bundle = await consume_envelope(db, node_uuid)
+    db_epoch = await get_key_epoch(db)
+    bundle = await consume_envelope(db, node_uuid, epoch=db_epoch)
     if bundle is None:
         return None
     try:
-        db_epoch = await get_key_epoch(db)
         keys = {
             "hmac_key": bytes(bundle[0:32]),
             "dek_key": bytes(bundle[32:64]),
@@ -1017,18 +1015,22 @@ async def _rekey_republish_body(db: AsyncSession, node_uuid: str) -> int:
     ).fetchone()
     if self_row is None or self_row.ha_state != "primary":
         return 0  # single re-publisher : the primary owns reconciliation
+    hybrid = settings.cluster_rekey_algorithm == "x25519-ml-kem-768"
+    recipient_key = "n.rekey_pub_hybrid" if hybrid else "n.rekey_pub"
     waiting = (
         await db.execute(
-            text("""
+            text(f"""
                 SELECT n.node_uuid FROM vault_cluster_nodes n
                 WHERE n.node_uuid != :self
                   AND n.ha_state = 'quarantined'
-                  AND n.rekey_pub IS NOT NULL
+                  AND {recipient_key} IS NOT NULL
                   AND NOT EXISTS (
                       SELECT 1 FROM vault_rekey_envelope e
-                      WHERE e.key_epoch = :epoch AND e.node_uuid = n.node_uuid)
+                      WHERE e.key_epoch = :epoch AND e.node_uuid = n.node_uuid
+                        AND (e.recipient_fpr = sha256({recipient_key})
+                             OR (e.recipient_fpr IS NULL AND NOT :hybrid)))
             """),
-            {"self": node_uuid, "epoch": db_epoch},
+            {"self": node_uuid, "epoch": db_epoch, "hybrid": hybrid},
         )
     ).fetchall()
     if not waiting:

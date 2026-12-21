@@ -233,12 +233,15 @@ async def _write_rows(db, shared, node):
 
 
 @pytest_asyncio.fixture
-async def cluster_identity(admin_token):
+async def cluster_identity(admin_token, request, monkeypatch):
     """Mint a cluster CA, store it, sign this node's cert to disk, set cluster_id.
 
     Yields dict with node_uuid, ca cert/key, signer key, and signer cert PEM.
     Cleans up cert files + envelope rows + test config/node rows after.
     """
+    monkeypatch.setattr(
+        settings, "cluster_ca_algorithm", getattr(request, "param", "ed25519")
+    )
     node_uuid = init_node_uuid(os.environ["RHORIZON_NODE_UUID_PATH"])
     ca_cert, ca_key, _fpr = cluster_ca.mint_cluster_ca(
         common_name="test-cluster", validity_days=30
@@ -780,3 +783,73 @@ async def test_republish_noop_when_not_primary(cluster_identity, master_password
     async with async_session() as db:
         assert await _rekey_republish_body(db, self_uuid) == 0
         assert await _envelope_rows(db, 5) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cluster_identity", ["ed25519", "ml-dsa-65"], indirect=True)
+async def test_hybrid_rollout(cluster_identity, master_password, monkeypatch):
+    from api.app.cluster_ha_loops import _publish_rekey_pub
+
+    node = cluster_identity["node_uuid"]
+    pub = vault.ensure_rekey_keypair()
+    epoch = 9
+    vault.set_key_epoch(epoch - 1)
+    async with async_session() as db:
+        await _set_db_epoch(db, epoch)
+        await _insert_node(db, node, pub)
+        await _insert_node(
+            db, "legacy-recipient", bytes(PrivateKey.generate().public_key)
+        )
+        await db.execute(
+            text(
+                "UPDATE vault_cluster_nodes SET cert_fingerprint=:fp WHERE node_uuid=:u"
+            ),
+            {
+                "fp": cluster_ca.compute_fingerprint(
+                    cluster_identity["signer_cert_pem"]
+                ),
+                "u": node,
+            },
+        )
+        assert await _publish_rekey_pub(db, node, pub)
+        assert not await _publish_rekey_pub(db, node, pub)
+        expected = await _real_bundle(db, master_password)
+
+        async def publish(generation=epoch):
+            return await publish_envelope(
+                db, bytearray(expected), generation, rotator_is_master=False
+            )
+
+        assert await publish() == 2
+        monkeypatch.setattr(settings, "cluster_rekey_algorithm", "x25519-ml-kem-768")
+        assert await consume_envelope(db, node) is None
+        assert await publish() == 1
+        assert set(await _envelope_rows(db, epoch)) == {node, SHARED_ROW_UUID}
+        assert await consume_envelope(db, node) == expected
+        monkeypatch.setattr(settings, "cluster_rekey_algorithm", "x25519")
+        assert await publish() == 0
+        assert await publish(epoch - 1) == 0
+        assert await consume_envelope(db, node) == expected
+
+        monkeypatch.setattr(settings, "cluster_rekey_algorithm", "x25519-ml-kem-768")
+        await db.execute(
+            text(
+                "UPDATE vault_cluster_nodes SET rekey_attestation = "
+                "rekey_attestation || CAST(:tampered AS jsonb) WHERE node_uuid=:u"
+            ),
+            {"u": node, "tampered": '{"signature":"00"}'},
+        )
+        assert await publish() == 0
+        assert await consume_envelope(db, node) is None
+
+        await db.execute(
+            text(
+                "UPDATE vault_cluster_nodes SET rekey_pub_hybrid=NULL "
+                "WHERE node_uuid=:u"
+            ),
+            {"u": node},
+        )
+        assert await publish() == 0
+        assert await _envelope_rows(db, epoch) == [SHARED_ROW_UUID]
+        monkeypatch.setattr(settings, "cluster_rekey_algorithm", "x25519")
+        assert await publish() == 0

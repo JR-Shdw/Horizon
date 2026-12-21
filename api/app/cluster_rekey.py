@@ -10,20 +10,11 @@ publishes a temporary, signed, per-recipient envelope so live-but-stale peers
 adopt the new generation automatically -- no operator action, no plaintext key
 on the wire, and nothing recoverable from the DB alone.
 
-Two security invariants make this sound (see shared/plan-ha-rekey-envelope.md) :
-
-  I1  NEVER AN UNENCRYPTED KEY IN TRANSIT OR AT REST. The new key bundle exists
-      only as (a) ciphertext under an ephemeral content key K (the ``blob`` at
-      rest), (b) ciphertext sealed to a node's X25519 pubkey (per-peer
-      ``wrapped_k``), or (c) live in one node's mlock'd RAM after local decrypt.
-
-  I2  REAL 2FA WITH STRONG INDEPENDENCE. Adopting the new keys needs TWO secrets
-      held by two parties : the recipient's X25519 private key (possession,
-      RAM-only on that node) opens K, AND a valid Ed25519 signature from the
-      rotating master -- verified against the cluster CA -- proves origin. A
-      DB-write attacker can neither READ (no privkey) nor INJECT (no signature)
-      keys. Dropping the signature collapses I2 -> DB-write becomes key
-      substitution, so the signature is non-negotiable.
+An ephemeral AES-256-GCM key encrypts the bundle. Each recipient gets its own
+wrap of that key using the configured suite. V2 authenticates the recipient's
+hybrid public key with its cluster identity and binds the wrap to the signed
+blob and node UUID. Both versions use the rotating node's cluster certificate
+to verify the origin of the blob before opening a wrap.
 
 The envelope wraps the 160-byte sub-key bundle
 ``hmac||dek||audit||ha_wrap||pki_wrap``
@@ -41,14 +32,15 @@ in-RAM adoption (seal/unseal + Shamir re-split + follower RPC refresh) lives in
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from datetime import datetime, timezone
 
 from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from rhorizon_crypto import rekey_seal, secure_zero
+from rhorizon_crypto import hybrid_rekey_seal, rekey_seal, secure_zero
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,12 +52,96 @@ from .vault_state import vault
 log = logging.getLogger("rhorizon.cluster_rekey")
 
 # Shared-row sentinel : the single row per epoch that carries the bulk blob +
-# Ed25519 signature + signer cert. Per-recipient rows use real node_uuids, none
+# identity signature + signer cert. Per-recipient rows use real node_uuids, none
 # of which can be "*" (UUIDs are hex+dashes), so there is no collision.
 SHARED_ROW_UUID = "*"
 
 BUNDLE_LEN = 160  # hmac(32) || dek(32) || audit(32) || ha_wrap(32) || pki_wrap(32)
 _AESGCM_NONCE_LEN = 12
+_V2 = b"RHRE\x02"
+_V1_BLOB_LEN = _AESGCM_NONCE_LEN + BUNDLE_LEN + 16
+
+
+def _recipient_aad(digest: bytes, node_uuid: str) -> bytes:
+    return b"rhorizon.ha.rekey.v2.recipient\0" + digest + node_uuid.encode()
+
+
+def _key_claim(cluster_id: str, node_uuid: str, public: bytes) -> bytes:
+    return json.dumps(
+        ["rhorizon.ha.recipient.v2", cluster_id, node_uuid, public.hex()],
+        separators=(",", ":"),
+    ).encode()
+
+
+async def advertise_recipient(
+    db: AsyncSession, node_uuid: str, legacy: bytes, hybrid: bytes
+) -> bool:
+    """Sign the hybrid recipient key once per keypair or certificate renewal."""
+    row = (
+        await db.execute(
+            text("""
+        SELECT cert_fingerprint FROM vault_cluster_nodes WHERE node_uuid = :u
+          AND (rekey_pub IS DISTINCT FROM :p OR rekey_pub_hybrid IS DISTINCT FROM :h
+               OR rekey_attestation->>'fingerprint' IS DISTINCT FROM cert_fingerprint)
+    """),
+            {"u": node_uuid, "p": legacy, "h": hybrid},
+        )
+    ).fetchone()
+    if row is None:
+        return False
+
+    cluster_id = await _read_config(db, "vault_cluster_config", "cluster_id")
+    proof = None
+    try:
+        pair = cluster_cert.load_cluster_cert(
+            settings.cluster_cert_path, settings.cluster_cert_key_path
+        )
+        if (
+            pair
+            and cluster_id
+            and cluster_ca.compute_fingerprint(pair[0]) == row.cert_fingerprint
+        ):
+            message = _key_claim(cluster_id, node_uuid, hybrid)
+            signature = cluster_ca.parse_key(pair[1]).sign(message)
+            public = cluster_ca.parse_cert(pair[0]).public_key()
+            if not isinstance(public, cluster_ca.ClusterPublicKey):
+                raise ValueError("unsupported recipient identity")
+            public.verify(signature, message)
+            proof = json.dumps(
+                {
+                    "fingerprint": row.cert_fingerprint,
+                    "cert": pair[0].decode("ascii"),
+                    "signature": signature.hex(),
+                }
+            )
+    except (
+        OSError,
+        InvalidSignature,
+        ValueError,
+        TypeError,
+        UnsupportedAlgorithm,
+        cluster_ca.ClusterCaError,
+    ):
+        # Renewal updates the two credential files separately. Preserve the
+        # legacy advertisement and retry the signed claim on the next heartbeat.
+        log.warning("rekey recipient identity unavailable for %s", node_uuid)
+    result = await db.execute(
+        text("""
+        UPDATE vault_cluster_nodes SET rekey_pub=:p, rekey_pub_hybrid=:h,
+               rekey_attestation=CAST(:proof AS jsonb)
+        WHERE node_uuid=:u AND cert_fingerprint=:fpr
+          AND (rekey_pub IS DISTINCT FROM :p OR rekey_pub_hybrid IS DISTINCT FROM :h
+               OR rekey_attestation IS DISTINCT FROM CAST(:proof AS jsonb))
+    """),
+        {
+            "u": node_uuid,
+            "p": legacy,
+            "h": hybrid if proof else None,
+            "proof": proof,
+            "fpr": row.cert_fingerprint,
+        },
+    )
+    return bool(result.rowcount)
 
 
 def _aad(cluster_id: str, epoch: int) -> bytes:
@@ -78,11 +154,10 @@ def _aad(cluster_id: str, epoch: int) -> bytes:
 
 
 def _signed_digest(cluster_id: str, epoch: int, blob: bytes) -> bytes:
-    """SHA-512 over (cluster_id || epoch || blob) -- the Ed25519 signed message.
+    """SHA-512 over (cluster_id || epoch || blob) -- the signed message.
 
     Same cluster_id/epoch binding as the AAD : the signature attests *this*
-    blob, for *this* cluster, at *this* generation. Ed25519 hashes internally,
-    but we sign the digest so the signed message stays a fixed 64 bytes.
+    blob, for *this* cluster, at *this* generation.
     """
     h = hashlib.sha512()
     h.update(f"vault-rekey:{cluster_id}:{epoch}:".encode())
@@ -130,15 +205,10 @@ async def publish_envelope(
     -> ``_rekey_roll_forward_body`` finds nothing -> the fence quarantines the
     whole host until an operator re-unseals it.
 
-    Steps (all in one committed txn) :
-      1. Supersede : DELETE every envelope row for ``key_epoch < epoch`` -- only
-         the current generation's envelope may exist at rest (forward secrecy).
-      2. Build K (ephemeral 32B), ``blob = AESGCM(K, bundle, AAD)``, and the
-         Ed25519 ``sig`` over ``H(cluster_id||epoch||blob)`` using this node's
-         CA-signed mTLS identity key.
-      3. Write the shared row ('*') with blob+sig+signer_cert.
-      4. For each non-evicted, non-revoked peer that has published a rekey_pub :
-         ``wrapped_k = crypto_box_seal(K, peer_pub)`` and a per-node row.
+    Replace the shared ciphertext and all recipient wraps in one transaction.
+    A republish generates a new content key, including for the same epoch.
+    Serialize publishers so a delayed retry cannot replace a newer generation
+    or downgrade an existing hybrid envelope for the same generation.
 
     Returns the number of per-recipient rows written (0 if not an HA cluster,
     no cert on disk, or no eligible peers). Best-effort and self-contained : on
@@ -182,29 +252,57 @@ async def publish_envelope(
 
         self_uuid = get_node_uuid()
         keep_self = not rotator_is_master  # follower rotation : host master is stale
+        hybrid = settings.cluster_rekey_algorithm == "x25519-ml-kem-768"
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('rhorizon:ha:rekey-publish'))")
+        )
+        latest = (
+            await db.execute(
+                text(
+                    "SELECT key_epoch, octet_length(blob) AS size, "
+                    "substring(blob from 1 for 5) AS prefix FROM vault_rekey_envelope "
+                    "WHERE node_uuid = :u AND key_epoch >= :e "
+                    "ORDER BY key_epoch DESC LIMIT 1"
+                ),
+                {"u": SHARED_ROW_UUID, "e": epoch},
+            )
+        ).fetchone()
+        if latest and (
+            latest.key_epoch > epoch
+            or (
+                not hybrid
+                and latest.size == len(_V2) + _V1_BLOB_LEN
+                and latest.prefix == _V2
+            )
+        ):
+            await db.commit()
+            return 0
         revoked = await cluster_membership.read_revoked_uuids(db)
+        key_column = "rekey_pub_hybrid" if hybrid else "rekey_pub"
         rows = (
             await db.execute(
                 text(
-                    "SELECT node_uuid, rekey_pub FROM vault_cluster_nodes "
-                    "WHERE rekey_pub IS NOT NULL AND ha_state != 'evicted'"
+                    f"SELECT node_uuid, {key_column} AS rekey_pub, cert_fingerprint, "
+                    "rekey_attestation FROM vault_cluster_nodes "
+                    f"WHERE {key_column} IS NOT NULL AND ha_state != 'evicted'"
                 )
             )
         ).fetchall()
         recipients = [
-            (r.node_uuid, bytes(r.rekey_pub))
+            r
             for r in rows
             if r.node_uuid not in revoked and (keep_self or r.node_uuid != self_uuid)
         ]
 
         # 1. Supersede older generations.
         await db.execute(
-            text("DELETE FROM vault_rekey_envelope WHERE key_epoch < :e"),
+            text("DELETE FROM vault_rekey_envelope WHERE key_epoch <= :e"),
             {"e": epoch},
         )
 
-        if not recipients:
-            # No peer to roll forward : still drop stale rows, commit, done.
+        if not recipients and not hybrid:
+            # Hybrid publishes its signed version marker even without recipients,
+            # so a delayed classic writer cannot downgrade this generation.
             await db.commit()
             return 0
 
@@ -213,8 +311,9 @@ async def publish_envelope(
         try:
             nonce = os.urandom(_AESGCM_NONCE_LEN)
             ct = AESGCM(bytes(k)).encrypt(nonce, bytes(bundle), _aad(cluster_id, epoch))
-            blob = nonce + ct
-            sig = signer_key.sign(_signed_digest(cluster_id, epoch, blob))
+            blob = (_V2 if hybrid else b"") + nonce + ct
+            digest = _signed_digest(cluster_id, epoch, blob)
+            sig = signer_key.sign(digest)
 
             # 3. Shared row (upsert so a re-published epoch is idempotent).
             await db.execute(
@@ -237,9 +336,34 @@ async def publish_envelope(
 
             # 4. Per-recipient sealed boxes.
             written = 0
-            for uuid, pub in recipients:
+            if hybrid and recipients:
+                ca = await cluster_ca.load_cluster_ca_cert(db)
+                if ca is None:
+                    raise ValueError("missing cluster CA for hybrid rekey")
+                prev_ca = await cluster_ca.load_cluster_ca_prev_cert(db)
+            for recipient in recipients:
+                uuid, pub = recipient.node_uuid, bytes(recipient.rekey_pub)
                 try:
-                    wrapped = bytes(rekey_seal(pub, k))
+                    if hybrid:
+                        proof = recipient.rekey_attestation
+                        cert = proof["cert"]
+                        if (
+                            cluster_ca.compute_fingerprint(cert.encode("ascii"))
+                            != recipient.cert_fingerprint
+                        ):
+                            raise ValueError("recipient certificate changed")
+                        signer = _verify_signer_cert(
+                            cert, ca, prev_ca, expected_node=uuid
+                        )
+                        signer.verify(
+                            bytes.fromhex(proof["signature"]),
+                            _key_claim(cluster_id, uuid, pub),
+                        )
+                        wrapped = hybrid_rekey_seal(
+                            pub, k, _recipient_aad(digest, uuid)
+                        )
+                    else:
+                        wrapped = rekey_seal(pub, k)
                 except Exception:
                     log.warning(
                         "publish_envelope: bad rekey_pub for %s -- skipping", uuid
@@ -248,11 +372,19 @@ async def publish_envelope(
                 await db.execute(
                     text(
                         "INSERT INTO vault_rekey_envelope "
-                        "(key_epoch, node_uuid, wrapped_k) VALUES (:e, :u, :w) "
+                        "(key_epoch, node_uuid, wrapped_k, recipient_fpr) "
+                        "VALUES (:e, :u, :w, :fpr) "
                         "ON CONFLICT (key_epoch, node_uuid) DO UPDATE SET "
-                        "wrapped_k = EXCLUDED.wrapped_k, created_at = NOW()"
+                        "wrapped_k = EXCLUDED.wrapped_k, "
+                        "recipient_fpr = EXCLUDED.recipient_fpr, "
+                        "created_at = NOW()"
                     ),
-                    {"e": epoch, "u": uuid, "w": wrapped},
+                    {
+                        "e": epoch,
+                        "u": uuid,
+                        "w": wrapped,
+                        "fpr": hashlib.sha256(pub).digest(),
+                    },
                 )
                 written += 1
         finally:
@@ -283,8 +415,12 @@ async def publish_envelope(
 
 
 def _verify_signer_cert(
-    cert_pem: str, ca_cert_pem: bytes, prev_ca_cert_pem: bytes | None
-) -> Ed25519PublicKey:
+    cert_pem: str,
+    ca_cert_pem: bytes,
+    prev_ca_cert_pem: bytes | None,
+    *,
+    expected_node: str | None = None,
+) -> cluster_ca.ClusterPublicKey:
     """Validate the signer cert against the cluster CA ; return its public key.
 
     Reuses the mTLS dual-CA verifier (current CA first, prev CA during a
@@ -305,13 +441,21 @@ def _verify_signer_cert(
     )
     # Raises MtlsBadSignatureError if neither CA signed the cert.
     cluster_mtls._verify_signature_dual(cert, ca_cert, prev_ca)
-    return cert.public_key()
+    cluster_mtls._verify_client_cert_usage(cert)
+    if expected_node is not None and cluster_mtls._extract_cn(cert) != expected_node:
+        raise ValueError("recipient certificate belongs to another node")
+    public = cert.public_key()
+    if not isinstance(public, cluster_ca.ClusterPublicKey):
+        raise ValueError("unsupported envelope signer key")
+    return public
 
 
-async def consume_envelope(db: AsyncSession, my_uuid: str) -> bytearray | None:
+async def consume_envelope(
+    db: AsyncSession, my_uuid: str, *, epoch: int | None = None
+) -> bytearray | None:
     """Open + verify this node's envelope for the current DB epoch.
 
-    Peer-side. Returns the validated 128-byte sub-key bundle (a bytearray the
+    Peer-side. Returns the validated 160-byte sub-key bundle (a bytearray the
     caller MUST adopt then ``secure_zero``), or ``None`` when there is nothing
     to do or the envelope must be rejected -- in which case the S1 fence
     quarantines the node. Does NOT mutate vault state : verification is fully
@@ -325,7 +469,7 @@ async def consume_envelope(db: AsyncSession, my_uuid: str) -> bytearray | None:
     """
     from .key_epoch import get_key_epoch
 
-    db_epoch = await get_key_epoch(db)  # coerces a missing/corrupt row to 0
+    db_epoch = await get_key_epoch(db) if epoch is None else epoch
     local = vault.key_epoch
     if local is None or local >= db_epoch:
         return None  # unknown generation, or already current -- nothing to roll
@@ -382,7 +526,8 @@ async def consume_envelope(db: AsyncSession, my_uuid: str) -> bytearray | None:
         signer_pub = _verify_signer_cert(
             shared.signer_cert, ca_cert_pem.encode("ascii"), prev_ca_cert_pem
         )
-        signer_pub.verify(sig, _signed_digest(cluster_id, db_epoch, blob))
+        digest = _signed_digest(cluster_id, db_epoch, blob)
+        signer_pub.verify(sig, digest)
     except Exception as exc:
         log.error(
             "consume_envelope: ORIGIN AUTH FAILED for epoch=%d (%s) -- REJECTING",
@@ -395,7 +540,15 @@ async def consume_envelope(db: AsyncSession, my_uuid: str) -> bytearray | None:
     k = None
     bundle = None
     try:
-        k = vault.rekey_seal_open(bytes(mine.wrapped_k))
+        if len(blob) == len(_V2) + _V1_BLOB_LEN and blob.startswith(_V2):
+            k = vault.hybrid_rekey_open(
+                bytes(mine.wrapped_k), _recipient_aad(digest, my_uuid)
+            )
+            blob = blob[len(_V2) :]
+        elif len(blob) == _V1_BLOB_LEN and settings.cluster_rekey_algorithm == "x25519":
+            k = vault.rekey_seal_open(bytes(mine.wrapped_k))
+        else:
+            raise ValueError("unsupported HA envelope version or policy")
         # 3. Recover the bundle under K (AAD re-binds cluster_id + epoch).
         plaintext = AESGCM(bytes(k)).decrypt(
             blob[:_AESGCM_NONCE_LEN],
