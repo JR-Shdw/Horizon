@@ -49,6 +49,7 @@ from rhorizon_crypto import MasterRpcServer as RustMasterRpcServer
 
 from .cluster_rpc import MasterRpcClient
 from .cluster_rpc import MasterRpcServer as PythonMasterRpcServer
+from .config import STORAGE_NONCE_SIZES, settings
 from .key_epoch import validate_key_epoch
 
 log = logging.getLogger("rhorizon")
@@ -757,20 +758,36 @@ class VaultState:
     @staticmethod
     def _parse_chained_secret_wire(
         result_hex: str,
+        storage_version: int = 1,
     ) -> tuple[bytes, bytes, bytes, bytes]:
-        """Parse wrapped_dek(60) || secret_nonce(24) || ciphertext."""
         raw = bytes.fromhex(result_hex)
-        if len(raw) < 100:  # 60-byte wrapped DEK + 24-byte nonce + 16-byte tag
+        secret_nonce_len, dek_nonce_len = STORAGE_NONCE_SIZES[storage_version]
+        dek_end = dek_nonce_len + 48
+        if dek_nonce_len == 28 and not raw.startswith(b"RHD2"):
+            raise ValueError("invalid versioned DEK in RPC response")
+        if secret_nonce_len == 16 and raw[dek_end : dek_end + 4] != b"RHS2":
+            raise ValueError("invalid versioned secret in RPC response")
+        secret_start = dek_end + secret_nonce_len
+        if len(raw) < secret_start + 16:
             raise ValueError("invalid chained secret RPC response")
-        return raw[12:60], raw[:12], raw[84:], raw[60:84]
+        return (
+            raw[dek_nonce_len:dek_end],
+            raw[:dek_nonce_len],
+            raw[secret_start:],
+            raw[dek_end:secret_start],
+        )
 
     def _secret_encrypt_local(
-        self, plaintext: bytes, dek_aad: bytes, secret_aad: bytes
+        self,
+        plaintext: bytes,
+        dek_aad: bytes,
+        secret_aad: bytes,
+        storage_version: int = 1,
     ) -> tuple[bytes, bytes, bytes, bytes]:
         if self._dek_enc is None:
             raise VaultSealedError()
         result = self._wrap.chained_secret_encrypt(
-            self._dek_enc, plaintext, dek_aad, secret_aad
+            self._dek_enc, plaintext, dek_aad, secret_aad, storage_version
         )
         return tuple(bytes(part) for part in result)
 
@@ -805,6 +822,7 @@ class VaultState:
         old_secret_aad: bytes,
         new_dek_aad: bytes,
         new_secret_aad: bytes,
+        storage_version: int = 1,
     ) -> tuple[bytes, bytes, bytes, bytes]:
         if self._dek_enc is None:
             raise VaultSealedError()
@@ -818,6 +836,7 @@ class VaultState:
             old_secret_aad,
             new_dek_aad,
             new_secret_aad,
+            storage_version,
         )
         return tuple(bytes(part) for part in result)
 
@@ -856,6 +875,7 @@ class VaultState:
             self._dek_enc,
             new_dek_aad,
             new_secret_aad,
+            settings.secret_storage_version,
         )
         return tuple(bytes(part) for part in result)
 
@@ -1018,17 +1038,19 @@ class VaultState:
         self, plaintext: bytes, dek_aad: bytes, secret_aad: bytes
     ) -> tuple[bytes, bytes, bytes, bytes]:
         """Generate/wrap a DEK and encrypt a secret without exposing the DEK."""
+        version = settings.secret_storage_version
         if self._rpc_client is not None:
             result_hex = await self._call_rpc(
-                "secret_encrypt",
+                "secret_encrypt_v2" if version != 1 else "secret_encrypt",
                 {
+                    "storage_version": version,
                     "plaintext": plaintext.hex(),
                     "dek_aad": dek_aad.hex(),
                     "secret_aad": secret_aad.hex(),
                 },
             )
-            return self._parse_chained_secret_wire(result_hex)
-        return self._secret_encrypt_local(plaintext, dek_aad, secret_aad)
+            return self._parse_chained_secret_wire(result_hex, version)
+        return self._secret_encrypt_local(plaintext, dek_aad, secret_aad, version)
 
     async def secret_decrypt(
         self,
@@ -1074,10 +1096,12 @@ class VaultState:
         new_secret_aad: bytes,
     ) -> tuple[bytes, bytes, bytes, bytes]:
         """Re-encrypt a secret under a fresh DEK entirely inside Rust."""
+        version = settings.secret_storage_version
         if self._rpc_client is not None:
             result_hex = await self._call_rpc(
-                "secret_reencrypt",
+                "secret_reencrypt_v2" if version != 1 else "secret_reencrypt",
                 {
+                    "storage_version": version,
                     "old_encrypted_dek": old_encrypted_dek.hex(),
                     "old_dek_nonce": old_dek_nonce.hex(),
                     "old_dek_aad": old_dek_aad.hex(),
@@ -1088,7 +1112,7 @@ class VaultState:
                     "new_secret_aad": new_secret_aad.hex(),
                 },
             )
-            return self._parse_chained_secret_wire(result_hex)
+            return self._parse_chained_secret_wire(result_hex, version)
         return self._secret_reencrypt_local(
             old_encrypted_dek,
             old_dek_nonce,
@@ -1098,6 +1122,7 @@ class VaultState:
             old_secret_aad,
             new_dek_aad,
             new_secret_aad,
+            version,
         )
 
     async def ha_wrap_encrypt(self, plaintext: bytes, aad: bytes) -> bytes:

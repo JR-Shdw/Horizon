@@ -47,6 +47,13 @@ def parse_notify_internal_allow(
     return tuple(entries)
 
 
+SecretStorageSuite = Literal[
+    "xchacha20-aesgcm", "aesgcm-xchacha20", "aesgcm-aesgcm", "xchacha20-xchacha20"
+]
+# value nonce length, DEK nonce length for each persisted profile
+STORAGE_NONCE_SIZES = {1: (24, 12), 2: (16, 28), 3: (16, 12), 4: (24, 28)}
+
+
 class Settings(BaseSettings):
     # PostgreSQL
     database_url: str = "postgresql+asyncpg://rhorizon:rhorizon@postgres:5432/rhorizon"
@@ -145,6 +152,17 @@ class Settings(BaseSettings):
     protected_delete_retention_days: int = (
         365  # 'protected' mode reaper window (no auto-purge if 0)
     )
+    secret_storage_suite: SecretStorageSuite = "xchacha20-aesgcm"
+
+    @property
+    def secret_storage_version(self) -> int:
+        return {
+            "xchacha20-aesgcm": 1,
+            "aesgcm-xchacha20": 2,
+            "aesgcm-aesgcm": 3,
+            "xchacha20-xchacha20": 4,
+        }[self.secret_storage_suite]
+
     audit_signature_algorithm: Literal["auto", "ed25519", "ml-dsa-65"] = "auto"
     audit_dir: str = "/var/log/rhorizon"  # audit log directory
     audit_lite_checkpoint_enabled: bool = True

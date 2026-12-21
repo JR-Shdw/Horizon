@@ -1430,7 +1430,7 @@ async def rotate_password(
     for row in dek_rows.fetchall():
         aad = dek_aad(str(row.id))
         wrapped = bytes(row.nonce) + bytes(row.encrypted_key)
-        rewrapped = bytes(old_aesgcm.rewrap_to(new_aesgcm, wrapped, aad))
+        rewrapped = bytes(old_aesgcm.rewrap_storage_dek_to(new_aesgcm, wrapped, aad))
         await db.execute(
             text("""
                 UPDATE vault_dek
@@ -1438,8 +1438,8 @@ async def rotate_password(
                 WHERE id = CAST(:id AS uuid)
             """),
             {
-                "ekey": rewrapped[12:],
-                "nonce": rewrapped[:12],
+                "ekey": rewrapped[-48:],
+                "nonce": rewrapped[:-48],
                 "id": str(row.id),
             },
         )
@@ -2585,7 +2585,9 @@ async def rotate_dek_key(
         try:
             aad = dek_aad(str(row.id))
             wrapped = bytes(row.nonce) + bytes(row.encrypted_key)
-            new_wrapped = bytes(old_aesgcm.rewrap_to(new_aesgcm, wrapped, aad))
+            new_wrapped = bytes(
+                old_aesgcm.rewrap_storage_dek_to(new_aesgcm, wrapped, aad)
+            )
         except Exception:
             log_authfail(client_ip, f"rotate_dek_key_unwrap_failed_{row.id}")
             await db.rollback()
@@ -2599,8 +2601,8 @@ async def rotate_dek_key(
                 "WHERE id = CAST(:id AS uuid)"
             ),
             {
-                "ekey": new_wrapped[12:],
-                "nonce": new_wrapped[:12],
+                "ekey": new_wrapped[-48:],
+                "nonce": new_wrapped[:-48],
                 "id": str(row.id),
             },
         )

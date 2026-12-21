@@ -68,7 +68,7 @@ Public-key signatures make the chain externally verifiable. The symmetric
 `audit_key` HMAC chain remains as a fallback and to verify rows signed under it
 before an audit identity existed - `/audit/verify` dispatches per entry.
 
-**XChaCha20-Poly1305** for secret bodies - a 24-byte random nonce makes
+**XChaCha20-Poly1305** for secret bodies by default - a 24-byte random nonce makes
 accidental collisions negligible at the expected write volume; nonce
 reuse is still forbidden. `Poly1305` provides AEAD integrity. Each secret has
 its own DEK; the AAD binds to the UTF-8 byte lengths and values of
@@ -80,11 +80,15 @@ with `InvalidTag`. The current v2 encoding is:
 ```
 
 Rows written before v2 retain `aad_version=1` and use the legacy
-`secret:{name}:{namespace}` encoding when read. Any rewrite or logical restore
+`secret:{name}:{namespace}` encoding when read. A new logical version or logical restore
 upgrades the row to v2.
 
-**AES-256-GCM** for the DEK envelope - keeps `dek_key` rotation cheap
+**AES-256-GCM** for the default DEK envelope - keeps `dek_key` rotation cheap
 (re-wrap N small ciphertexts) without touching the secret bodies.
+
+The operator can select the cipher for each layer with `RH_SECRET_STORAGE_SUITE`.
+Readers identify each layer from its stored nonce encoding. Migrating a row
+creates a fresh DEK and preserves its existing AAD encoding. [Storage migration](../howto/upgrade.md#migrate-stored-secrets)
 
 Normal secret CRUD chains both envelopes inside Rust. The per-secret DEK is
 generated, wrapped, unwrapped, used, and wiped without entering Python.

@@ -75,8 +75,10 @@ _OPS = frozenset(
         "aesgcm_encrypt",
         "aesgcm_decrypt",
         "secret_encrypt",
+        "secret_encrypt_v2",
         "secret_decrypt",
         "secret_reencrypt",
+        "secret_reencrypt_v2",
         "audit_sign",
         "audit_sign_identity",
         "audit_mldsa65",
@@ -977,11 +979,12 @@ class MasterRpcServer:
             aad = bytes.fromhex(args["aad"])
             plain = self.vault._aesgcm_decrypt_local(ct, nonce, aad)
             return plain.hex()
-        if op == "secret_encrypt":
+        if op in {"secret_encrypt", "secret_encrypt_v2"}:
             result = self.vault._secret_encrypt_local(
                 bytes.fromhex(args["plaintext"]),
                 bytes.fromhex(args["dek_aad"]),
                 bytes.fromhex(args["secret_aad"]),
+                storage_version=args["storage_version"] if op.endswith("_v2") else 1,
             )
             encrypted_dek, dek_nonce, ciphertext, secret_nonce = result
             return (dek_nonce + encrypted_dek + secret_nonce + ciphertext).hex()
@@ -1000,7 +1003,7 @@ class MasterRpcServer:
                 from rhorizon_crypto import secure_zero
 
                 secure_zero(plaintext)
-        if op == "secret_reencrypt":
+        if op in {"secret_reencrypt", "secret_reencrypt_v2"}:
             result = self.vault._secret_reencrypt_local(
                 bytes.fromhex(args["old_encrypted_dek"]),
                 bytes.fromhex(args["old_dek_nonce"]),
@@ -1010,6 +1013,7 @@ class MasterRpcServer:
                 bytes.fromhex(args["old_secret_aad"]),
                 bytes.fromhex(args["new_dek_aad"]),
                 bytes.fromhex(args["new_secret_aad"]),
+                storage_version=args["storage_version"] if op.endswith("_v2") else 1,
             )
             encrypted_dek, dek_nonce, ciphertext, secret_nonce = result
             return (dek_nonce + encrypted_dek + secret_nonce + ciphertext).hex()

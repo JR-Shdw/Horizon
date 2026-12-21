@@ -59,8 +59,6 @@ from ..client_ip import get_client_ip
 from ..crypto import (
     SECRET_AAD_VERSION,
     dek_aad,
-    encrypt_secret,
-    generate_dek,
     secret_aad,
 )
 from ..custody import is_rust_custody_api
@@ -265,6 +263,8 @@ async def create_backup(
     )
     secrets = []
     for r in result.fetchall():
+        if len(r.nonce) != 24 or len(r.dek_nonce_hex) != 24:
+            backup_data["version"] = "5"
         secrets.append(
             {
                 "name": r.name,
@@ -781,13 +781,8 @@ async def restore_backup(
         #   3. on a follower: rotate_secret_from_backup returns None
         #      (reconstructing BackupCryptoContext via RPC would re-run
         #      Argon2id, ~0.5-1.5s, PER SECRET instead of once per
-        #      restore) and we fall back to the pre-existing sequence -
-        #      decrypt under BACKUP context, generate_dek() locally,
-        #      wrap it via vault.aesgcm_encrypt (multi-worker safe,
-        #      dispatches to master RPC), then encrypt_secret(). Both
-        #      the fresh DEK and the plaintext are briefly immutable
-        #      Python bytes on this path - documented, known, and only
-        #      hit when the restore call lands on a follower.
+        #      restore). Decrypt in the backup context, then send the value
+        #      through the live secret_encrypt path using the current policy.
         #   4. INSERT vault_dek + vault_secrets with the new ciphertexts,
         #   5. on the fallback path, secure_zero the plaintext bytearray
         #      returned by Rust; Drop on backup_ctx (later) zeroes the
@@ -817,13 +812,16 @@ async def restore_backup(
             current_secret_aad = secret_aad(name, namespace)
             backup_dek_aad_bytes = dek_aad(backup_dek_id)
 
-            # The vault_dek storage splits encrypted_key + nonce in
-            # two columns; recombine into the nonce(12) || ciphertext
-            # blob that BackupCryptoContext.decrypt_secret expects (same
-            # wire format as WrapKey.aesgcm_subkey_decrypt).
-            dek_wrapped = bytes.fromhex(s["dek_nonce"]) + bytes.fromhex(
-                s["dek_encrypted"]
-            )
+            dek_nonce = bytes.fromhex(s["dek_nonce"])
+            encrypted_key = bytes.fromhex(s["dek_encrypted"])
+            if len(encrypted_key) != 48 or not (
+                len(dek_nonce) == 12
+                or (len(dek_nonce) == 28 and dek_nonce.startswith(b"RHD2"))
+            ):
+                raise HTTPException(
+                    400, f"Backup secret {name!r} has an invalid DEK envelope"
+                )
+            dek_wrapped = dek_nonce + encrypted_key
             ciphertext_backup = bytes.fromhex(s["ciphertext"])
             nonce_backup = bytes.fromhex(s["nonce"])
 
@@ -862,12 +860,13 @@ async def restore_backup(
                         nonce_backup,
                         backup_secret_aad,
                     )
-                    new_dek = generate_dek()
-                    encrypted_dek, new_dek_nonce = await vault.aesgcm_encrypt(
-                        new_dek, new_dek_aad
-                    )
-                    new_ciphertext, new_secret_nonce = encrypt_secret(
-                        bytes(secret_clear), new_dek, current_secret_aad
+                    (
+                        encrypted_dek,
+                        new_dek_nonce,
+                        new_ciphertext,
+                        new_secret_nonce,
+                    ) = await vault.secret_encrypt(
+                        bytes(secret_clear), new_dek_aad, current_secret_aad
                     )
 
                 await db.execute(
@@ -921,13 +920,7 @@ async def restore_backup(
                 )
                 restored["secrets"] += 1
             finally:
-                # Only the fallback path (follower) produces a Python-side
-                # plaintext at all. Zero the PyByteArray Rust returned; two
-                # copies remain un-zeroable from Python on that path only -
-                # `bytes(secret_clear)` above (PyNaCl's aead binding rejects
-                # a bytearray message, forcing an immutable copy) and the
-                # immutable `new_dek`. Both are RAM-only (mlockall'd). The
-                # master/single-worker fast path above never creates either.
+                # Wipe the mutable backup plaintext after the follower RPC.
                 if secret_clear is not None:
                     secure_zero(secret_clear)
 

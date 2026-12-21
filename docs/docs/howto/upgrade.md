@@ -22,6 +22,50 @@ neither HA configuration nor a certificate rotation.
    Confirm that `GET /readiness` returns HTTP 200 and run
    `rhorizon audit verify` with an authorized account.
 
+## Migrate stored secrets
+
+The default KV storage profile, `xchacha20-aesgcm`, keeps existing values
+and new writes readable by the previous release. The other supported profiles
+are `aesgcm-xchacha20`, `aesgcm-aesgcm` and `xchacha20-xchacha20`.
+The first name selects the cipher for the value, the second for its data
+encryption key (DEK). They denote AES-256-GCM and XChaCha20-Poly1305.
+This setting covers static secrets and their retained versions.
+
+1. Restore a recent full PostgreSQL backup to a separate database. Check a
+   current value, a retained version and `rhorizon audit verify`. Keep that
+   recovery point and the credentials needed to unseal it.
+2. Upgrade every API, native extension and custodian under the default policy.
+   Older binaries cannot read rows written with the optional profiles. Also
+   upgrade your restore environment before creating backups in a new format.
+3. Set `RH_SECRET_STORAGE_SUITE` (Helm: `api.secretStorageSuite`) to the
+   chosen profile on every writer, restart, unseal if needed and check
+   `GET /readiness`. New writes use that profile immediately. Existing rows
+   remain readable during the backfill.
+4. With an admin token granting write access, send one batch at a time.
+   For example, with `RH_SECRET_STORAGE_SUITE=aesgcm-xchacha20`:
+
+   ```bash
+   curl --fail-with-body -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+     "$VAULT_URL/api/v1/vault/secrets/migrate-storage?target_suite=aesgcm-xchacha20&limit=25"
+   ```
+
+   Repeat until the response contains `"has_more": false`. Each batch commits
+   up to 100 rows atomically. Reads can continue. Writers may briefly wait.
+   If a writer already holds the lock, retry after the HTTP 409
+   `Retry-After` delay. A policy mismatch also returns 409 and requires
+   correcting the configuration or target. After interruption, repeat the
+   same request. The operation includes retained history and preserves
+   version numbers. Each committed nonempty batch adds an audit entry.
+5. Check a current and historical value and run `rhorizon audit verify`.
+   A normal migration runs in place and requires no dump/import.
+
+**Downgrade:** while all readers are still upgraded, set the historical
+profile on every writer and repeat the migration with
+`target_suite=xchacha20-aesgcm` until complete. Verify reads before
+downgrading. Keep a compatible restore environment for backups taken while
+optional profiles were in use. Restoring the pre-migration snapshot
+discards writes made after that snapshot.
+
 ## Breaking changes when enabling optional algorithms
 
 | Change | Who is affected | Before switching |

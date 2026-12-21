@@ -22,11 +22,14 @@ use hkdf::Hkdf;
 use hmac::Mac;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes};
+use pyo3::types::PyByteArray;
 use sha2::Sha512;
 use zeroize::Zeroize;
 
-use crate::{aes_gcm_decrypt_aad, chained_secret_encrypt, lock_secret_memory, HmacSha512, WrapKey};
+use crate::{
+    aes_gcm_decrypt_aad, chained_secret_decrypt, encrypt_storage_secret, lock_secret_memory,
+    HmacSha512, StorageSuite, WrapKey,
+};
 
 // Argon2id parameters, must match libsodium `crypto_pwhash_alg` with
 // ALG_ARGON2ID13, opslimit=3, memlimit=256 MB (see api/app/crypto.py:34-37).
@@ -211,6 +214,20 @@ impl BackupCryptoContext {
         nonce: &[u8],
         secret_aad: &[u8],
     ) -> PyResult<Vec<u8>> {
+        if dek_wrapped.len() != crate::DEK_WRAPPED_BYTES
+            || (nonce.len() == 16 && nonce.starts_with(b"RHS2"))
+        {
+            let clear = chained_secret_decrypt(
+                self.dek_key.as_slice(),
+                dek_wrapped,
+                dek_id_aad,
+                ciphertext,
+                nonce,
+                secret_aad,
+            )
+            .map_err(PyValueError::new_err)?;
+            return Ok(clear.as_slice().to_vec());
+        }
         if nonce.len() != XCHACHA_NONCE_BYTES {
             return Err(PyValueError::new_err(format!(
                 "XChaCha20-Poly1305 IETF nonce must be {} bytes (got {})",
@@ -325,6 +342,7 @@ impl BackupCryptoContext {
     /// wraps the fresh DEK the same way the live create/update path
     /// does. Only the four ciphertext outputs return to Python.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (dek_wrapped, dek_id_aad, ciphertext, nonce, secret_aad, current_wrap, current_encrypted_dek_subkey, new_dek_aad, new_secret_aad, storage_version=1))]
     fn rotate_secret<'py>(
         &self,
         py: Python<'py>,
@@ -339,7 +357,9 @@ impl BackupCryptoContext {
         current_encrypted_dek_subkey: &[u8],
         new_dek_aad: &[u8],
         new_secret_aad: &[u8],
+        storage_version: u8,
     ) -> PyResult<crate::PyChainedSecretCiphertext<'py>> {
+        let suite = StorageSuite::from_version(storage_version).map_err(PyValueError::new_err)?;
         let mut plaintext =
             self.decrypt_secret_raw(dek_wrapped, dek_id_aad, ciphertext, nonce, secret_aad)?;
 
@@ -351,21 +371,17 @@ impl BackupCryptoContext {
             }
         };
 
-        let result = chained_secret_encrypt(
+        let result = encrypt_storage_secret(
             &current_dek_key.data,
             &plaintext,
             new_dek_aad,
             new_secret_aad,
+            suite,
         );
         plaintext.zeroize();
         let result = result.map_err(PyValueError::new_err)?;
 
-        Ok((
-            PyBytes::new(py, &result.wrapped_dek[12..]),
-            PyBytes::new(py, &result.wrapped_dek[..12]),
-            PyBytes::new(py, &result.ciphertext),
-            PyBytes::new(py, &result.secret_nonce),
-        ))
+        Ok(crate::chained_secret_to_python(py, &result))
     }
 
     /// Decrypt a config blob (notification channel config, dynamic
@@ -706,6 +722,7 @@ mod tests {
                     &encrypted_dek_subkey,
                     new_dek_aad.as_bytes(),
                     new_secret_aad.as_bytes(),
+                    1,
                 )
                 .expect("rotate_secret should succeed");
 

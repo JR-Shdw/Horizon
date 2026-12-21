@@ -117,6 +117,8 @@ spec:
               value: {{ .Values.api.custodianWorkers | quote }}
             - name: RH_MAX_CONCURRENT_REQUESTS
               value: {{ .Values.api.maxConcurrentRequests | quote }}
+            - name: RH_SECRET_STORAGE_SUITE
+              value: {{ .Values.api.secretStorageSuite | quote }}
             - name: RH_AUDIT_SIGNATURE_ALGORITHM
               value: {{ .Values.api.auditSignatureAlgorithm | quote }}
             - name: RH_CLUSTER_CA_ALGORITHM

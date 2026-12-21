@@ -35,8 +35,6 @@ from ..audit import log_action
 from ..authfail import log_authfail
 from ..client_ip import get_client_ip
 from ..crypto import (
-    decrypt_dek,
-    decrypt_secret,
     dek_aad,
     derive_keys,
     derive_master_key_async,
@@ -228,23 +226,18 @@ async def oneshot_read(
                     404, f"Secret not found: {body.namespace}/{body.name}"
                 )
 
-            dek = decrypt_dek(
+            clear = await vault.secret_decrypt(
                 bytes(row.encrypted_key),
                 bytes(row.dek_nonce),
-                keys["dek_key"],
-                None,  # aesgcm cache - let decrypt_dek build a fresh one
                 dek_aad(str(row.dek_id)),
-            )
-            plaintext = decrypt_secret(
                 bytes(row.ciphertext),
                 bytes(row.nonce),
-                dek,
-                secret_aad(
-                    body.name,
-                    body.namespace,
-                    version=row.aad_version,
-                ),
+                secret_aad(body.name, body.namespace, version=row.aad_version),
             )
+            try:
+                value = clear.decode()
+            finally:
+                secure_zero(clear)
 
             if row.is_honey:
                 from ..honey import alert_honey_access
@@ -268,7 +261,7 @@ async def oneshot_read(
             await db.commit()
             _m.secrets_read.inc()
             return OneshotResponse(
-                value=plaintext.decode(),
+                value=value,
                 name=body.name,
                 namespace=body.namespace,
             )

@@ -151,6 +151,11 @@ async def keys_match_current_data(
     if row is None:
         return not require_sample
     try:
+        if hasattr(aesgcm, "check_storage_dek"):
+            aesgcm.check_storage_dek(
+                bytes(row.nonce) + bytes(row.encrypted_key), dek_aad(str(row.id))
+            )
+            return True
         decrypt_dek(
             bytes(row.encrypted_key),
             bytes(row.nonce),

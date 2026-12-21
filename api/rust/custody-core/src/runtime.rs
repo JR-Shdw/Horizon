@@ -9,10 +9,11 @@ use subtle::ConstantTimeEq;
 
 use crate::operations::{
     aes256_gcm_decrypt_locked, aes256_gcm_encrypt, audit_ed25519_public_key, audit_ed25519_sign,
-    audit_ed25519_sign_raw, audit_hmac_sha512, chained_secret_decrypt, chained_secret_encrypt,
-    chained_secret_reencrypt, generate_audit_identity_envelope, hkdf_sha512_aes256_gcm_encrypt,
-    hmac_sha512, AuditIdentityEnvelope, ChainedSecretCiphertext, ChainedSecretReencryptInput,
-    ED25519_SEED_BYTES, ED25519_SIGNATURE_BYTES, HMAC_SHA512_BYTES,
+    audit_ed25519_sign_raw, audit_hmac_sha512, chained_secret_decrypt, encrypt_storage_secret,
+    generate_audit_identity_envelope, hkdf_sha512_aes256_gcm_encrypt, hmac_sha512,
+    reencrypt_storage_secret, AuditIdentityEnvelope, ChainedSecretCiphertext,
+    ChainedSecretReencryptInput, StorageSuite, ED25519_SEED_BYTES, ED25519_SIGNATURE_BYTES,
+    HMAC_SHA512_BYTES,
 };
 use crate::secure_memory::LockedSecret;
 use crate::CUSTODY_V1_RUNTIME_BUNDLE_BYTES;
@@ -640,9 +641,10 @@ impl RuntimeBundleSlot {
         plaintext: &[u8],
         dek_aad: &[u8],
         secret_aad: &[u8],
+        suite: StorageSuite,
     ) -> Result<ChainedSecretCiphertext, String> {
         let key = self.key_snapshot(RuntimeKeyKind::Dek)?;
-        chained_secret_encrypt(key.as_slice(), plaintext, dek_aad, secret_aad)
+        encrypt_storage_secret(key.as_slice(), plaintext, dek_aad, secret_aad, suite)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -668,9 +670,10 @@ impl RuntimeBundleSlot {
     pub fn chained_secret_reencrypt(
         &self,
         input: ChainedSecretReencryptInput<'_>,
+        suite: StorageSuite,
     ) -> Result<ChainedSecretCiphertext, String> {
         let key = self.key_snapshot(RuntimeKeyKind::Dek)?;
-        chained_secret_reencrypt(key.as_slice(), input)
+        reencrypt_storage_secret(key.as_slice(), input, suite)
     }
 
     pub fn clear(&self) -> Result<(), String> {

@@ -21,7 +21,8 @@ use std::thread;
 
 use rhorizon_custody_core::control::{ControlCapability, MAX_CONTROL_CAPABILITY_BYTES};
 use rhorizon_custody_core::operations::{
-    ChainedSecretCiphertext, ChainedSecretReencryptInput, AES_GCM_NONCE_BYTES, DEK_WRAPPED_BYTES,
+    ChainedSecretCiphertext, ChainedSecretReencryptInput, StorageSuite, AES_GCM_NONCE_BYTES,
+    DEK_WRAPPED_BYTES,
 };
 #[cfg(test)]
 use rhorizon_custody_core::operations::{XCHACHA_NONCE_BYTES, XCHACHA_TAG_BYTES};
@@ -749,10 +750,8 @@ fn wrapped_dek_from_args(
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     let encrypted = decode_hex(arguments, encrypted_field)?;
     let nonce = decode_hex(arguments, nonce_field)?;
-    if nonce.len() != AES_GCM_NONCE_BYTES {
-        return Err(format!(
-            "{nonce_field} must be exactly {AES_GCM_NONCE_BYTES} bytes"
-        ));
+    if rhorizon_custody_core::operations::StorageCipher::from_dek_nonce(&nonce).is_err() {
+        return Err(format!("{nonce_field} has an unsupported DEK envelope"));
     }
     let encrypted_bytes = DEK_WRAPPED_BYTES - AES_GCM_NONCE_BYTES;
     if encrypted.len() != encrypted_bytes {
@@ -1604,7 +1603,11 @@ fn dispatch_operation(
                 .pki_wrap_decrypt(&wrapped, &aad)
                 .map(|plaintext| Value::String(hex::encode(plaintext.as_slice())))
         }
-        "secret_encrypt" => {
+        op @ ("secret_encrypt" | "secret_encrypt_v2") => {
+            let suite = StorageSuite::for_rpc(
+                op,
+                arguments.get("storage_version").and_then(Value::as_u64),
+            )?;
             if sealed {
                 return Err("vault sealed".to_string());
             }
@@ -1613,7 +1616,7 @@ fn dispatch_operation(
             let secret_aad = decode_hex(arguments, "secret_aad")?;
             state
                 .runtime
-                .chained_secret_encrypt(&plaintext, &dek_aad, &secret_aad)
+                .chained_secret_encrypt(&plaintext, &dek_aad, &secret_aad, suite)
                 .map(encode_chained_secret)
         }
         "secret_decrypt" => {
@@ -1636,7 +1639,11 @@ fn dispatch_operation(
                 )
                 .map(|plaintext| Value::String(hex::encode(plaintext.as_slice())))
         }
-        "secret_reencrypt" => {
+        op @ ("secret_reencrypt" | "secret_reencrypt_v2") => {
+            let suite = StorageSuite::for_rpc(
+                op,
+                arguments.get("storage_version").and_then(Value::as_u64),
+            )?;
             if sealed {
                 return Err("vault sealed".to_string());
             }
@@ -1650,15 +1657,18 @@ fn dispatch_operation(
             let new_secret_aad = decode_hex(arguments, "new_secret_aad")?;
             state
                 .runtime
-                .chained_secret_reencrypt(ChainedSecretReencryptInput {
-                    old_wrapped_dek: &old_wrapped_dek,
-                    old_dek_aad: &old_dek_aad,
-                    old_ciphertext: &old_ciphertext,
-                    old_secret_nonce: &old_secret_nonce,
-                    old_secret_aad: &old_secret_aad,
-                    new_dek_aad: &new_dek_aad,
-                    new_secret_aad: &new_secret_aad,
-                })
+                .chained_secret_reencrypt(
+                    ChainedSecretReencryptInput {
+                        old_wrapped_dek: &old_wrapped_dek,
+                        old_dek_aad: &old_dek_aad,
+                        old_ciphertext: &old_ciphertext,
+                        old_secret_nonce: &old_secret_nonce,
+                        old_secret_aad: &old_secret_aad,
+                        new_dek_aad: &new_dek_aad,
+                        new_secret_aad: &new_secret_aad,
+                    },
+                    suite,
+                )
                 .map(encode_chained_secret)
         }
         operation => Err(format!("unknown op: {operation}")),
@@ -3186,51 +3196,64 @@ mod tests {
             })
         )
         .is_err());
-        let rotated = dispatch_operation(
-            &coordinator,
-            false,
-            "secret_reencrypt",
-            &json!({
-                "old_encrypted_dek": hex::encode(encrypted_dek),
-                "old_dek_nonce": hex::encode(dek_nonce),
-                "old_dek_aad": hex::encode(b"dek:old"),
-                "old_ciphertext": hex::encode(ciphertext),
-                "old_secret_nonce": hex::encode(secret_nonce),
-                "old_secret_aad": hex::encode(b"secret:old"),
-                "new_dek_aad": hex::encode(b"dek:new"),
-                "new_secret_aad": hex::encode(b"secret:new")
-            }),
-        )
-        .expect("chained reencrypt")
-        .as_str()
-        .expect("rotated wire hex")
-        .to_string();
-        let rotated = hex::decode(rotated).expect("decode rotated wire");
-        assert_ne!(&rotated[..DEK_WRAPPED_BYTES], &chained[..DEK_WRAPPED_BYTES]);
-        assert_eq!(
-            dispatch_operation(
+        for (op, version, wrap_len, value_len) in [
+            (
+                "secret_reencrypt",
+                1,
+                AES_GCM_NONCE_BYTES,
+                XCHACHA_NONCE_BYTES,
+            ),
+            ("secret_reencrypt_v2", 2, 28, 16),
+            ("secret_reencrypt_v2", 3, 12, 16),
+            ("secret_reencrypt_v2", 4, 28, 24),
+        ] {
+            let rotated = dispatch_operation(
                 &coordinator,
                 false,
-                "secret_decrypt",
+                op,
                 &json!({
-                    "encrypted_dek": hex::encode(
-                        &rotated[AES_GCM_NONCE_BYTES..DEK_WRAPPED_BYTES]
-                    ),
-                    "dek_nonce": hex::encode(&rotated[..AES_GCM_NONCE_BYTES]),
-                    "dek_aad": hex::encode(b"dek:new"),
-                    "ciphertext": hex::encode(
-                        &rotated[DEK_WRAPPED_BYTES + XCHACHA_NONCE_BYTES..]
-                    ),
-                    "secret_nonce": hex::encode(
-                        &rotated[
-                            DEK_WRAPPED_BYTES..DEK_WRAPPED_BYTES + XCHACHA_NONCE_BYTES
-                        ]
-                    ),
-                    "secret_aad": hex::encode(b"secret:new")
-                })
-            ),
-            Ok(Value::String(hex::encode(b"chained custodian secret")))
-        );
+                    "storage_version": version,
+                    "old_encrypted_dek": hex::encode(encrypted_dek),
+                    "old_dek_nonce": hex::encode(dek_nonce),
+                    "old_dek_aad": hex::encode(b"dek:old"),
+                    "old_ciphertext": hex::encode(ciphertext),
+                    "old_secret_nonce": hex::encode(secret_nonce),
+                    "old_secret_aad": hex::encode(b"secret:old"),
+                    "new_dek_aad": hex::encode(b"dek:new"),
+                    "new_secret_aad": hex::encode(b"secret:new")
+                }),
+            )
+            .expect("chained reencrypt")
+            .as_str()
+            .expect("rotated wire hex")
+            .to_string();
+            let rotated = hex::decode(rotated).expect("decode rotated wire");
+            let dek_end = wrap_len + encrypted_dek.len();
+            let body_start = dek_end + value_len;
+            assert_ne!(&rotated[wrap_len..dek_end], encrypted_dek);
+            assert_eq!(
+                dispatch_operation(
+                    &coordinator,
+                    false,
+                    "secret_decrypt",
+                    &json!({
+                        "encrypted_dek": hex::encode(
+                            &rotated[wrap_len..dek_end]
+                        ),
+                        "dek_nonce": hex::encode(&rotated[..wrap_len]),
+                        "dek_aad": hex::encode(b"dek:new"),
+                        "ciphertext": hex::encode(
+                            &rotated[body_start..]
+                        ),
+                        "secret_nonce": hex::encode(
+                            &rotated[dek_end..body_start]
+                        ),
+                        "secret_aad": hex::encode(b"secret:new")
+                    })
+                ),
+                Ok(Value::String(hex::encode(b"chained custodian secret")))
+            );
+        }
         assert_eq!(
             dispatch_operation(&coordinator, true, "unseal", &arguments),
             Ok(json!({"generation": 11, "state": "already-unsealed"}))

@@ -28,7 +28,7 @@ pub const ED25519_SIGNATURE_BYTES: usize = 64;
 pub struct ChainedSecretCiphertext {
     pub wrapped_dek: Vec<u8>,
     pub ciphertext: Vec<u8>,
-    pub secret_nonce: [u8; XCHACHA_NONCE_BYTES],
+    pub secret_nonce: Vec<u8>,
 }
 
 pub struct ChainedSecretReencryptInput<'a> {
@@ -301,36 +301,218 @@ pub fn aes256_gcm_decrypt_locked(
     Ok(plaintext)
 }
 
-/// Generate a per-secret DEK, wrap it under the runtime DEK key, and encrypt
-/// the secret with XChaCha20-Poly1305. The plaintext DEK is locked and wiped.
+/// The legacy format has a 12-byte DEK nonce and a 24-byte value nonce.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StorageCipher {
+    AesGcm,
+    XChaCha,
+}
+
+#[derive(Clone, Copy)]
+pub struct StorageSuite {
+    value: StorageCipher,
+    wrap: StorageCipher,
+}
+
+const DEK_V2: &[u8] = b"RHD2";
+const VALUE_V2: &[u8] = b"RHS2";
+
+impl StorageSuite {
+    pub const LEGACY: Self = Self {
+        value: StorageCipher::XChaCha,
+        wrap: StorageCipher::AesGcm,
+    };
+    pub fn for_rpc(operation: &str, version: Option<u64>) -> Result<Self, String> {
+        if operation.ends_with("_v2") {
+            let version = version
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or("missing storage suite")?;
+            Self::from_version(version)
+        } else {
+            Ok(Self::LEGACY)
+        }
+    }
+
+    pub fn from_version(version: u8) -> Result<Self, String> {
+        use StorageCipher::{AesGcm, XChaCha};
+        let (value, wrap) = match version {
+            1 => return Ok(Self::LEGACY),
+            2 => (AesGcm, XChaCha),
+            3 => (AesGcm, AesGcm),
+            4 => (XChaCha, XChaCha),
+            _ => return Err("unsupported storage suite".into()),
+        };
+        Ok(Self { value, wrap })
+    }
+}
+
+impl StorageCipher {
+    pub fn from_dek_nonce(nonce: &[u8]) -> Result<Self, String> {
+        match nonce.len() {
+            AES_GCM_NONCE_BYTES => Ok(Self::AesGcm),
+            28 if nonce.starts_with(DEK_V2) => Ok(Self::XChaCha),
+            _ => Err("unsupported DEK envelope".into()),
+        }
+    }
+
+    fn from_value_nonce(nonce: &[u8]) -> Result<Self, String> {
+        match nonce.len() {
+            XCHACHA_NONCE_BYTES => Ok(Self::XChaCha),
+            16 if nonce.starts_with(VALUE_V2) => Ok(Self::AesGcm),
+            _ => Err("unsupported secret envelope".into()),
+        }
+    }
+}
+
+pub fn join_storage_dek(nonce: &[u8], encrypted: &[u8]) -> Result<Vec<u8>, String> {
+    StorageCipher::from_dek_nonce(nonce)?;
+    if encrypted.len() != AES_256_KEY_BYTES + AES_GCM_TAG_BYTES {
+        return Err("invalid wrapped DEK ciphertext length".into());
+    }
+    Ok([nonce, encrypted].concat())
+}
+
+impl ChainedSecretCiphertext {
+    pub fn dek_parts(&self) -> (&[u8], &[u8]) {
+        self.wrapped_dek
+            .split_at(self.wrapped_dek.len() - (AES_256_KEY_BYTES + AES_GCM_TAG_BYTES))
+    }
+}
+
+fn storage_wrap_key(key: &[u8]) -> Result<LockedSecret, String> {
+    let mut derived = LockedSecret::from_slice(&[0; 32], "storage v2 wrapping key")?;
+    Hkdf::<Sha512>::new(None, key)
+        .expand(
+            b"rhorizon.storage.v2.xchacha20poly1305.dek",
+            derived.as_mut_slice(),
+        )
+        .map_err(|_| "invalid wrapping key length".to_string())?;
+    Ok(derived)
+}
+
+fn xchacha_encrypt(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|e| e.to_string())?;
+    let mut nonce = vec![0; XCHACHA_NONCE_BYTES];
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|e| e.to_string())?;
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| "Secret encryption failed".to_string())?;
+    Ok((nonce, ciphertext))
+}
+
+fn xchacha_open(
+    key: &[u8],
+    nonce: &[u8],
+    ct: &[u8],
+    aad: &[u8],
+    label: &str,
+) -> Result<LockedSecret, String> {
+    if nonce.len() != XCHACHA_NONCE_BYTES || ct.len() < XCHACHA_TAG_BYTES {
+        return Err("invalid XChaCha20-Poly1305 envelope".into());
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|e| e.to_string())?;
+    let (ciphertext, tag) = ct.split_at(ct.len() - XCHACHA_TAG_BYTES);
+    let mut clear = LockedSecret::from_slice(ciphertext, label)?;
+    cipher
+        .decrypt_in_place_detached(
+            XNonce::from_slice(nonce),
+            aad,
+            clear.as_mut_slice(),
+            chacha20poly1305::Tag::from_slice(tag),
+        )
+        .map_err(|_| "Secret decryption failed - wrong key or tampered data".to_string())?;
+    Ok(clear)
+}
+
+pub fn wrap_storage_dek(
+    key: &[u8],
+    dek: &[u8],
+    aad: &[u8],
+    cipher: StorageCipher,
+) -> Result<Vec<u8>, String> {
+    match cipher {
+        StorageCipher::AesGcm => aes256_gcm_encrypt(key, dek, aad),
+        StorageCipher::XChaCha => {
+            let derived = storage_wrap_key(key)?;
+            let (nonce, ct) = xchacha_encrypt(derived.as_slice(), dek, &[DEK_V2, aad].concat())?;
+            Ok([DEK_V2, &nonce, &ct].concat())
+        }
+    }
+}
+
+pub fn open_storage_dek(
+    key: &[u8],
+    wrapped: &[u8],
+    aad: &[u8],
+) -> Result<(StorageCipher, LockedSecret), String> {
+    let offset = wrapped
+        .len()
+        .checked_sub(AES_256_KEY_BYTES + AES_GCM_TAG_BYTES)
+        .ok_or("short wrapped DEK")?;
+    let (nonce, ct) = wrapped.split_at(offset);
+    let cipher = StorageCipher::from_dek_nonce(nonce)?;
+    let clear = match cipher {
+        StorageCipher::AesGcm => {
+            aes256_gcm_decrypt_locked(key, wrapped, aad, "chained secret DEK")?
+        }
+        StorageCipher::XChaCha => {
+            let derived = storage_wrap_key(key)?;
+            xchacha_open(
+                derived.as_slice(),
+                &nonce[DEK_V2.len()..],
+                ct,
+                &[DEK_V2, aad].concat(),
+                "chained secret DEK",
+            )?
+        }
+    };
+    Ok((cipher, clear))
+}
+
 pub fn chained_secret_encrypt(
     dek_key: &[u8],
     plaintext: &[u8],
     dek_aad: &[u8],
     secret_aad: &[u8],
 ) -> Result<ChainedSecretCiphertext, String> {
-    let mut dek = LockedSecret::from_vec(vec![0u8; AES_256_KEY_BYTES], "chained secret DEK")?;
-    if OsRng.try_fill_bytes(dek.as_mut_slice()).is_err() {
-        return Err("operating-system random number generation failed".to_string());
-    }
-    let wrapped_dek = aes256_gcm_encrypt(dek_key, dek.as_slice(), dek_aad)?;
-    debug_assert_eq!(wrapped_dek.len(), DEK_WRAPPED_BYTES);
-    let cipher = XChaCha20Poly1305::new_from_slice(dek.as_slice())
-        .map_err(|_| "XChaCha20 key load failed".to_string())?;
-    let mut secret_nonce = [0u8; XCHACHA_NONCE_BYTES];
-    if OsRng.try_fill_bytes(&mut secret_nonce).is_err() {
-        secret_nonce.zeroize();
-        return Err("operating-system random number generation failed".to_string());
-    }
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&secret_nonce),
-            Payload {
-                msg: plaintext,
-                aad: secret_aad,
-            },
-        )
-        .map_err(|_| "Secret encryption failed".to_string())?;
+    encrypt_storage_secret(
+        dek_key,
+        plaintext,
+        dek_aad,
+        secret_aad,
+        StorageSuite::LEGACY,
+    )
+}
+
+pub fn encrypt_storage_secret(
+    dek_key: &[u8],
+    plaintext: &[u8],
+    dek_aad: &[u8],
+    secret_aad: &[u8],
+    suite: StorageSuite,
+) -> Result<ChainedSecretCiphertext, String> {
+    let mut dek = LockedSecret::from_slice(&[0; AES_256_KEY_BYTES], "chained secret DEK")?;
+    OsRng
+        .try_fill_bytes(dek.as_mut_slice())
+        .map_err(|e| e.to_string())?;
+    let wrapped_dek = wrap_storage_dek(dek_key, dek.as_slice(), dek_aad, suite.wrap)?;
+    let (secret_nonce, ciphertext) = match suite.value {
+        StorageCipher::XChaCha => xchacha_encrypt(dek.as_slice(), plaintext, secret_aad)?,
+        StorageCipher::AesGcm => {
+            let encrypted =
+                aes256_gcm_encrypt(dek.as_slice(), plaintext, &[VALUE_V2, secret_aad].concat())?;
+            let (nonce, ciphertext) = encrypted.split_at(AES_GCM_NONCE_BYTES);
+            ([VALUE_V2, nonce].concat(), ciphertext.to_vec())
+        }
+    };
     Ok(ChainedSecretCiphertext {
         wrapped_dek,
         ciphertext,
@@ -338,7 +520,6 @@ pub fn chained_secret_encrypt(
     })
 }
 
-/// Unwrap a per-secret DEK and decrypt directly into locked, zeroizing memory.
 pub fn chained_secret_decrypt(
     dek_key: &[u8],
     wrapped_dek: &[u8],
@@ -347,39 +528,42 @@ pub fn chained_secret_decrypt(
     secret_nonce: &[u8],
     secret_aad: &[u8],
 ) -> Result<LockedSecret, String> {
-    if secret_nonce.len() != XCHACHA_NONCE_BYTES {
-        return Err(format!(
-            "XChaCha20-Poly1305 nonce must be {XCHACHA_NONCE_BYTES} bytes"
-        ));
-    }
-    if ciphertext.len() < XCHACHA_TAG_BYTES {
-        return Err("Secret decryption failed - wrong key or tampered data".to_string());
-    }
-    let dek = aes256_gcm_decrypt_locked(dek_key, wrapped_dek, dek_aad, "chained secret DEK")?;
-    if dek.len() != AES_256_KEY_BYTES {
-        return Err(format!("Unwrapped DEK must be {AES_256_KEY_BYTES} bytes"));
-    }
-    let cipher = XChaCha20Poly1305::new_from_slice(dek.as_slice())
-        .map_err(|_| "XChaCha20 key load failed".to_string())?;
-    let tag_offset = ciphertext.len() - XCHACHA_TAG_BYTES;
-    let mut plaintext =
-        LockedSecret::from_slice(&ciphertext[..tag_offset], "chained secret plaintext")?;
-    let tag = chacha20poly1305::Tag::from_slice(&ciphertext[tag_offset..]);
-    cipher
-        .decrypt_in_place_detached(
-            XNonce::from_slice(secret_nonce),
+    let (_, dek) = open_storage_dek(dek_key, wrapped_dek, dek_aad)?;
+    match StorageCipher::from_value_nonce(secret_nonce)? {
+        StorageCipher::XChaCha => xchacha_open(
+            dek.as_slice(),
+            secret_nonce,
+            ciphertext,
             secret_aad,
-            plaintext.as_mut_slice(),
-            tag,
-        )
-        .map_err(|_| "Secret decryption failed - wrong key or tampered data".to_string())?;
-    Ok(plaintext)
+            "chained secret plaintext",
+        ),
+        StorageCipher::AesGcm => {
+            let nonce = secret_nonce
+                .strip_prefix(VALUE_V2)
+                .filter(|n| n.len() == AES_GCM_NONCE_BYTES)
+                .ok_or("invalid v2 secret nonce")?;
+            aes256_gcm_decrypt_locked(
+                dek.as_slice(),
+                &[nonce, ciphertext].concat(),
+                &[VALUE_V2, secret_aad].concat(),
+                "chained secret plaintext",
+            )
+        }
+    }
 }
 
 /// Decrypt an existing secret and re-encrypt it under a fresh per-secret DEK.
 pub fn chained_secret_reencrypt(
     dek_key: &[u8],
     input: ChainedSecretReencryptInput<'_>,
+) -> Result<ChainedSecretCiphertext, String> {
+    reencrypt_storage_secret(dek_key, input, StorageSuite::LEGACY)
+}
+
+pub fn reencrypt_storage_secret(
+    dek_key: &[u8],
+    input: ChainedSecretReencryptInput<'_>,
+    suite: StorageSuite,
 ) -> Result<ChainedSecretCiphertext, String> {
     let plaintext = chained_secret_decrypt(
         dek_key,
@@ -389,11 +573,12 @@ pub fn chained_secret_reencrypt(
         input.old_secret_nonce,
         input.old_secret_aad,
     )?;
-    chained_secret_encrypt(
+    encrypt_storage_secret(
         dek_key,
         plaintext.as_slice(),
         input.new_dek_aad,
         input.new_secret_aad,
+        suite,
     )
 }
 

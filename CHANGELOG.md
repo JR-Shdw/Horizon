@@ -25,6 +25,12 @@ Upgrade readers and peers before enabling these options.
 
 ### Security
 
+- Add selectable encryption for static KV values and their data keys. The
+  historical profile remains the default. Upgrade all readers before selecting
+  a new profile with `RH_SECRET_STORAGE_SUITE`. Administrators can migrate
+  retained versions and current values in restartable, audited batches.
+  [Rollout and downgrade](docs/docs/howto/upgrade.md#migrate-stored-secrets)
+
 - Add independent HA policies for X25519 + ML-KEM-768 rotation envelopes
   and ML-DSA-65 cluster client and server certificates. Existing clusters
   keep their X25519 and Ed25519 defaults. Upgrade all nodes before enabling

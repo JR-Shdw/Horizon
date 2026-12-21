@@ -155,6 +155,52 @@ et le modèle de protection mémoire.
    habituels. Vérifiez que `GET /readiness` répond HTTP 200, puis lancez
    `rhorizon audit verify` avec un compte habilité.
 
+### Changer le chiffrement des secrets stockés
+
+Le profil par défaut `xchacha20-aesgcm` conserve le format historique. Les
+autres profils sont `aesgcm-xchacha20`, `aesgcm-aesgcm` et
+`xchacha20-xchacha20`. Le premier nom désigne le chiffrement de la valeur,
+le second celui de sa clé de données (DEK). Les deux algorithmes disponibles
+sont AES-256-GCM et XChaCha20-Poly1305. Ce réglage couvre les secrets
+statiques du coffre et leurs versions conservées.
+
+1. Restaurez une sauvegarde PostgreSQL complète dans une base de test.
+   Vérifiez une valeur courante, une ancienne version et la chaîne avec
+   `rhorizon audit verify`. Conservez cette sauvegarde et les moyens de
+   déverrouiller le coffre restauré.
+2. Mettez à jour toutes les API, leurs extensions Rust, les processus de garde
+   de clés et l’environnement de restauration, en gardant le profil par défaut.
+   Les anciens binaires ne savent pas lire les lignes écrites sous un nouveau
+   profil.
+3. Configurez `RH_SECRET_STORAGE_SUITE` (Helm : `api.secretStorageSuite`)
+   sur toutes les instances qui écrivent. Redémarrez, déverrouillez le coffre
+   si nécessaire et vérifiez que `GET /readiness` répond 200. Les nouvelles
+   écritures utilisent immédiatement le profil choisi.
+4. Migrez les lignes existantes avec un jeton administrateur ayant le droit
+   d’écriture. Exemple pour `RH_SECRET_STORAGE_SUITE=aesgcm-xchacha20` :
+
+   ```bash
+   curl --fail-with-body -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+     "$VAULT_URL/api/v1/vault/secrets/migrate-storage?target_suite=aesgcm-xchacha20&limit=25"
+   ```
+
+   Répétez jusqu’à obtenir `"has_more": false`. Chaque lot est atomique et
+   traite au plus 100 lignes. Les lectures restent possibles, les écritures
+   peuvent attendre brièvement. En cas de conflit avec une écriture, respectez
+   le délai `Retry-After` de la réponse 409. Si le profil demandé diffère de
+   celui du serveur, corrigez le réglage avant de reprendre. Après interruption,
+   relancez le même appel. Les numéros de version sont conservés et chaque lot
+   non vide laisse une entrée d’audit.
+5. Relisez une valeur courante et une version historique, puis vérifiez l’audit.
+   La migration se fait en place, sans dump/import.
+
+**Retour à une ancienne version du logiciel.** Avant de réinstaller les anciens
+binaires, remettez le profil historique sur toutes les instances, terminez la
+migration avec `target_suite=xchacha20-aesgcm` et vérifiez les lectures. Gardez
+un environnement de restauration compatible avec les sauvegardes prises sous
+un autre profil. Restaurer la sauvegarde initiale fait perdre les écritures
+postérieures à sa création.
+
 ### Ruptures de compatibilité en cas d’activation
 
 | Option activée | Conséquence et ordre de mise à jour |

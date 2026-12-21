@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from rhorizon_crypto import secure_zero
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..audit import log_action, log_read
@@ -26,7 +27,7 @@ from ..auth import (
     resolve_namespace_names,
 )
 from ..client_ip import get_client_ip
-from ..config import settings
+from ..config import STORAGE_NONCE_SIZES, SecretStorageSuite, settings
 from ..crypto import (
     SECRET_AAD_VERSION,
     dek_aad,
@@ -1188,6 +1189,123 @@ async def rotate_secret(
     await db.commit()
 
     return {"name": name, "version": new_version, "status": "rotated"}
+
+
+@router.post("/migrate-storage")
+async def migrate_storage(
+    request: Request,
+    target_suite: SecretStorageSuite,
+    limit: int = Query(25, ge=1, le=100),
+    token_info: dict = Depends(require_permission("admin", "w")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Migrate one atomic batch of current and historical KV values."""
+    vault.require_unsealed()
+    if target_suite != settings.secret_storage_suite:
+        raise HTTPException(409, "Target differs from this API's storage policy")
+    await require_generation_current(db, vault)
+    try:
+        # Keep each row and its version snapshots stable while replacing their
+        # envelopes. Reads remain available. Yield immediately to active writers.
+        await db.execute(
+            text(
+                "LOCK TABLE vault_secrets, vault_secret_versions "
+                "IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+            )
+        )
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "55P03":
+            raise
+        await db.rollback()
+        raise HTTPException(
+            409, "Secret writes active; retry this batch", headers={"Retry-After": "1"}
+        ) from exc
+
+    nonce_size, wrap_size = STORAGE_NONCE_SIZES[settings.secret_storage_version]
+    candidates = (
+        await db.execute(
+            text("""
+        WITH candidates AS (
+            SELECT id, id AS parent_id, false AS history, ciphertext, nonce,
+                   aad_version, dek_id
+            FROM vault_secrets
+            UNION ALL
+            SELECT id, secret_id, true, ciphertext, nonce, aad_version, dek_id
+            FROM vault_secret_versions
+        )
+        SELECT c.*, s.name, s.namespace, d.encrypted_key, d.nonce AS dek_nonce
+        FROM candidates c JOIN vault_secrets s ON s.id = c.parent_id
+        JOIN vault_dek d ON d.id = c.dek_id
+        WHERE octet_length(c.nonce) <> :size OR octet_length(d.nonce) <> :wrap
+           OR (:size = 16 AND substring(c.nonce from 1 for 4) <> :value_tag)
+           OR (:wrap = 28 AND substring(d.nonce from 1 for 4) <> :wrap_tag)
+        ORDER BY c.history, c.id LIMIT :n
+    """),
+            {
+                "size": nonce_size,
+                "wrap": wrap_size,
+                "value_tag": b"RHS2",
+                "wrap_tag": b"RHD2",
+                "n": limit + 1,
+            },
+        )
+    ).fetchall()
+
+    old_deks = set()
+    for row in candidates[:limit]:
+        new_id = str(_uuid.uuid4())
+        aad = secret_aad(row.name, row.namespace, version=row.aad_version)
+        wrapped, dek_nonce, ciphertext, nonce = await vault.secret_reencrypt(
+            bytes(row.encrypted_key),
+            bytes(row.dek_nonce),
+            dek_aad(str(row.dek_id)),
+            bytes(row.ciphertext),
+            bytes(row.nonce),
+            aad,
+            dek_aad(new_id),
+            aad,
+        )
+        await db.execute(
+            text(
+                "INSERT INTO vault_dek (id, encrypted_key, nonce) "
+                "VALUES (:id, :key, :nonce)"
+            ),
+            {"id": new_id, "key": wrapped, "nonce": dek_nonce},
+        )
+        table = "vault_secret_versions" if row.history else "vault_secrets"
+        await db.execute(
+            text(
+                f"UPDATE {table} SET dek_id=:dek, ciphertext=:ct, nonce=:nonce "
+                "WHERE id=:id"
+            ),
+            {"dek": new_id, "ct": ciphertext, "nonce": nonce, "id": row.id},
+        )
+        old_deks.add(row.dek_id)
+    if old_deks:
+        await db.execute(
+            text("""
+            DELETE FROM vault_dek d WHERE d.id = ANY(CAST(:ids AS uuid[]))
+              AND NOT EXISTS (SELECT 1 FROM vault_secrets WHERE dek_id=d.id)
+              AND NOT EXISTS (SELECT 1 FROM vault_secret_versions WHERE dek_id=d.id)
+              AND NOT EXISTS (SELECT 1 FROM vault_dynamic_engines WHERE dek_id=d.id)
+              AND NOT EXISTS (SELECT 1 FROM vault_notification_channels n
+                              WHERE n.dek_id=d.id)
+        """),
+            {"ids": list(old_deks)},
+        )
+        await log_action(
+            db,
+            actor=actor_display_name(token_info),
+            action="migrate_secret_storage",
+            detail={"suite": target_suite, "rows": min(limit, len(candidates))},
+            ip_address=get_client_ip(request),
+        )
+    await db.commit()
+    return {
+        "suite": target_suite,
+        "migrated": min(limit, len(candidates)),
+        "has_more": len(candidates) > limit,
+    }
 
 
 # POST /rotate-all, bulk rotation

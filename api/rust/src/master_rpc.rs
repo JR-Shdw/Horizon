@@ -74,8 +74,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::HmacSha512;
 use crate::{
     aes_gcm_decrypt_aad, aes_gcm_decrypt_aad_locked, aes_gcm_encrypt_aad, chained_secret_decrypt,
-    chained_secret_encrypt, chained_secret_reencrypt, hkdf_derive_and_aes_gcm_encrypt_aad,
-    lock_secret_memory, ChainedSecretCiphertext, ChainedSecretReencryptInput, DEK_WRAPPED_BYTES,
+    encrypt_storage_secret, hkdf_derive_and_aes_gcm_encrypt_aad, lock_secret_memory,
+    reencrypt_storage_secret, ChainedSecretCiphertext, ChainedSecretReencryptInput, StorageSuite,
+    DEK_WRAPPED_BYTES,
 };
 use rhorizon_custody_core::peer_cred::read_peer_cred;
 
@@ -852,10 +853,8 @@ fn wrapped_dek_from_args(
 ) -> Result<Vec<u8>, String> {
     let encrypted = decode_hex(args, encrypted_field)?;
     let nonce = decode_hex(args, nonce_field)?;
-    if nonce.len() != AES_GCM_NONCE_BYTES {
-        return Err(format!(
-            "{nonce_field} must be exactly {AES_GCM_NONCE_BYTES} bytes"
-        ));
+    if rhorizon_custody_core::operations::StorageCipher::from_dek_nonce(&nonce).is_err() {
+        return Err(format!("{nonce_field} has an unsupported DEK envelope"));
     }
     let encrypted_bytes = DEK_WRAPPED_BYTES - AES_GCM_NONCE_BYTES;
     if encrypted.len() != encrypted_bytes {
@@ -968,12 +967,15 @@ fn dispatch(state: &MasterRpcState, op: &str, args: &Value) -> Result<String, St
             let result = aes_gcm_decrypt_aad(&subkey.data, &wrapped, &aad);
             Ok(encode_sensitive_hex(result?))
         }
-        "secret_encrypt" => {
+        op @ ("secret_encrypt" | "secret_encrypt_v2") => {
+            let suite =
+                StorageSuite::for_rpc(op, args.get("storage_version").and_then(Value::as_u64))?;
             let plaintext = Zeroizing::new(decode_hex(args, "plaintext")?);
             let dek_aad = Zeroizing::new(decode_hex(args, "dek_aad")?);
             let secret_aad = Zeroizing::new(decode_hex(args, "secret_aad")?);
             let dek_key = aes_gcm_decrypt_aad_locked(state.key.as_slice(), &state.dek_enc()?, &[])?;
-            let result = chained_secret_encrypt(&dek_key.data, &plaintext, &dek_aad, &secret_aad);
+            let result =
+                encrypt_storage_secret(&dek_key.data, &plaintext, &dek_aad, &secret_aad, suite);
             Ok(encode_chained_secret(result?))
         }
         "secret_decrypt" => {
@@ -994,7 +996,9 @@ fn dispatch(state: &MasterRpcState, op: &str, args: &Value) -> Result<String, St
             let plaintext = result?;
             Ok(hex::encode(plaintext.as_slice()))
         }
-        "secret_reencrypt" => {
+        op @ ("secret_reencrypt" | "secret_reencrypt_v2") => {
+            let suite =
+                StorageSuite::for_rpc(op, args.get("storage_version").and_then(Value::as_u64))?;
             let old_wrapped_dek =
                 wrapped_dek_from_args(args, "old_encrypted_dek", "old_dek_nonce")?;
             let old_dek_aad = Zeroizing::new(decode_hex(args, "old_dek_aad")?);
@@ -1004,7 +1008,7 @@ fn dispatch(state: &MasterRpcState, op: &str, args: &Value) -> Result<String, St
             let new_dek_aad = Zeroizing::new(decode_hex(args, "new_dek_aad")?);
             let new_secret_aad = Zeroizing::new(decode_hex(args, "new_secret_aad")?);
             let dek_key = aes_gcm_decrypt_aad_locked(state.key.as_slice(), &state.dek_enc()?, &[])?;
-            let result = chained_secret_reencrypt(
+            let result = reencrypt_storage_secret(
                 &dek_key.data,
                 ChainedSecretReencryptInput {
                     old_wrapped_dek: &old_wrapped_dek,
@@ -1015,6 +1019,7 @@ fn dispatch(state: &MasterRpcState, op: &str, args: &Value) -> Result<String, St
                     new_dek_aad: &new_dek_aad,
                     new_secret_aad: &new_secret_aad,
                 },
+                suite,
             );
             Ok(encode_chained_secret(result?))
         }
@@ -1394,7 +1399,7 @@ mod tests {
         });
         assert_eq!(
             wrapped_dek_from_args(&short_nonce, "encrypted_dek", "dek_nonce").unwrap_err(),
-            format!("dek_nonce must be exactly {AES_GCM_NONCE_BYTES} bytes")
+            "dek_nonce has an unsupported DEK envelope"
         );
 
         let short_ciphertext = json!({
@@ -1478,6 +1483,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reopened, hex::encode(plaintext));
+    }
+
+    #[test]
+    fn versioned_secret_rpc_roundtrips_all_optional_profiles() {
+        let (state, _, _, _) = fixture();
+        let mut args = json!({"plaintext":"0123","dek_aad":"01","secret_aad":"02"});
+        assert!(dispatch(&state, "secret_encrypt_v2", &args).is_err());
+        for (version, dek_nonce_len, value_nonce_len) in [(2, 28, 16), (3, 12, 16), (4, 28, 24)] {
+            args["storage_version"] = version.into();
+            let wire = hex::decode(dispatch(&state, "secret_encrypt_v2", &args).unwrap()).unwrap();
+            let dek_end = dek_nonce_len + 48;
+            let value_start = dek_end + value_nonce_len;
+            let decrypted = dispatch(
+                &state,
+                "secret_decrypt",
+                &json!({
+                    "dek_nonce":hex::encode(&wire[..dek_nonce_len]),
+                    "encrypted_dek":hex::encode(&wire[dek_nonce_len..dek_end]),
+                    "secret_nonce":hex::encode(&wire[dek_end..value_start]),
+                    "ciphertext":hex::encode(&wire[value_start..]),
+                    "dek_aad":"01","secret_aad":"02",
+                }),
+            )
+            .unwrap();
+            assert_eq!(decrypted, "0123");
+        }
     }
 
     #[test]

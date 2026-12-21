@@ -31,13 +31,17 @@ use pyo3::types::{PyByteArray, PyBytes};
 use rhorizon_custody_core::operations::XCHACHA_NONCE_BYTES;
 use rhorizon_custody_core::operations::{
     aes256_gcm_decrypt as core_aes256_gcm_decrypt, aes256_gcm_encrypt as core_aes256_gcm_encrypt,
-    chained_secret_decrypt, chained_secret_encrypt, chained_secret_reencrypt,
-    ChainedSecretCiphertext, ChainedSecretReencryptInput, DEK_WRAPPED_BYTES,
+    chained_secret_decrypt, encrypt_storage_secret, join_storage_dek, open_storage_dek,
+    reencrypt_storage_secret, wrap_storage_dek, ChainedSecretCiphertext,
+    ChainedSecretReencryptInput, StorageSuite, DEK_WRAPPED_BYTES,
 };
 use sha2::Sha512;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(test)]
+use rhorizon_custody_core::operations::{chained_secret_encrypt, chained_secret_reencrypt};
 
 mod gf256_ct;
 mod ha_rekey;
@@ -417,9 +421,10 @@ fn chained_secret_to_python<'py>(
     py: Python<'py>,
     result: &ChainedSecretCiphertext,
 ) -> PyChainedSecretCiphertext<'py> {
+    let (nonce, encrypted) = result.dek_parts();
     (
-        PyBytes::new(py, &result.wrapped_dek[12..]),
-        PyBytes::new(py, &result.wrapped_dek[..12]),
+        PyBytes::new(py, encrypted),
+        PyBytes::new(py, nonce),
         PyBytes::new(py, &result.ciphertext),
         PyBytes::new(py, &result.secret_nonce),
     )
@@ -615,6 +620,7 @@ impl WrapKey {
 
     /// Generate and wrap a fresh DEK, then encrypt a secret under it. Returns
     /// encrypted_dek, dek_nonce, ciphertext, secret_nonce.
+    #[pyo3(signature = (encrypted_dek_subkey, plaintext, dek_aad, secret_aad, storage_version=1))]
     fn chained_secret_encrypt<'py>(
         &self,
         py: Python<'py>,
@@ -622,9 +628,11 @@ impl WrapKey {
         plaintext: &[u8],
         dek_aad: &[u8],
         secret_aad: &[u8],
+        storage_version: u8,
     ) -> PyResult<PyChainedSecretCiphertext<'py>> {
+        let suite = StorageSuite::from_version(storage_version).map_err(PyValueError::new_err)?;
         let dek_key = self.decrypt(encrypted_dek_subkey)?;
-        let result = chained_secret_encrypt(&dek_key.data, plaintext, dek_aad, secret_aad);
+        let result = encrypt_storage_secret(&dek_key.data, plaintext, dek_aad, secret_aad, suite);
         let result = result.map_err(PyValueError::new_err)?;
         Ok(chained_secret_to_python(py, &result))
     }
@@ -645,9 +653,8 @@ impl WrapKey {
         secret_aad: &[u8],
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let dek_key = self.decrypt(encrypted_dek_subkey)?;
-        let mut wrapped_dek = Vec::with_capacity(dek_nonce.len() + encrypted_dek.len());
-        wrapped_dek.extend_from_slice(dek_nonce);
-        wrapped_dek.extend_from_slice(encrypted_dek);
+        let wrapped_dek =
+            join_storage_dek(dek_nonce, encrypted_dek).map_err(PyValueError::new_err)?;
         let result = chained_secret_decrypt(
             &dek_key.data,
             &wrapped_dek,
@@ -665,6 +672,7 @@ impl WrapKey {
     // PyO3 exposes each persisted field explicitly. Grouping them would only
     // move concatenation and copying into Python.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (encrypted_dek_subkey, old_encrypted_dek, old_dek_nonce, old_dek_aad, old_ciphertext, old_secret_nonce, old_secret_aad, new_dek_aad, new_secret_aad, storage_version=1))]
     fn chained_secret_reencrypt<'py>(
         &self,
         py: Python<'py>,
@@ -677,12 +685,13 @@ impl WrapKey {
         old_secret_aad: &[u8],
         new_dek_aad: &[u8],
         new_secret_aad: &[u8],
+        storage_version: u8,
     ) -> PyResult<PyChainedSecretCiphertext<'py>> {
+        let suite = StorageSuite::from_version(storage_version).map_err(PyValueError::new_err)?;
         let dek_key = self.decrypt(encrypted_dek_subkey)?;
-        let mut old_wrapped_dek = Vec::with_capacity(old_dek_nonce.len() + old_encrypted_dek.len());
-        old_wrapped_dek.extend_from_slice(old_dek_nonce);
-        old_wrapped_dek.extend_from_slice(old_encrypted_dek);
-        let result = chained_secret_reencrypt(
+        let old_wrapped_dek =
+            join_storage_dek(old_dek_nonce, old_encrypted_dek).map_err(PyValueError::new_err)?;
+        let result = reencrypt_storage_secret(
             &dek_key.data,
             ChainedSecretReencryptInput {
                 old_wrapped_dek: &old_wrapped_dek,
@@ -693,6 +702,7 @@ impl WrapKey {
                 new_dek_aad,
                 new_secret_aad,
             },
+            suite,
         );
         let result = result.map_err(PyValueError::new_err)?;
         Ok(chained_secret_to_python(py, &result))
@@ -1761,6 +1771,25 @@ impl DekCipher {
             PyBytes::new(py, &wrapped),
             PyBytes::new(py, &public_key),
         ))
+    }
+
+    fn check_storage_dek(&self, wrapped: &[u8], aad: &[u8]) -> PyResult<()> {
+        open_storage_dek(&self.key, wrapped, aad)
+            .map(|_| ())
+            .map_err(PyValueError::new_err)
+    }
+    fn rewrap_storage_dek_to<'py>(
+        &self,
+        py: Python<'py>,
+        new_cipher: PyRef<'_, DekCipher>,
+        wrapped: &[u8],
+        aad: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let (suite, dek) =
+            open_storage_dek(&self.key, wrapped, aad).map_err(PyValueError::new_err)?;
+        let result = wrap_storage_dek(&new_cipher.key, dek.as_slice(), aad, suite)
+            .map_err(PyValueError::new_err)?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Re-wrap a nonce-prefixed AES-GCM blob under another locked DekCipher.

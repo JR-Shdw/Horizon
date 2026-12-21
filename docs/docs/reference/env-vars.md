@@ -25,6 +25,7 @@ Any setting `foo_bar` is set as `RH_FOO_BAR`.
 |-----|---------|---------|
 | `RH_DATABASE_URL` | `postgresql+asyncpg://rhorizon:rhorizon@postgres:5432/rhorizon` | asyncpg DSN (host `postgres` = the compose service name) |
 | `RH_DATABASE_SSL` | `verify-full` | PG TLS mode, 3-state: `disable` (plaintext, same-host only), `require` (encrypt, no cert verify), `verify-full` (encrypt + verify against `RH_DATABASE_CA_CERT`). Legacy booleans are coerced: `true`->`require`, `false`->`disable` |
+| `RH_SECRET_STORAGE_SUITE` | `xchacha20-aesgcm` | Static KV value and DEK ciphers. Also accepts `aesgcm-xchacha20`, `aesgcm-aesgcm` and `xchacha20-xchacha20`. [Migration procedure](../howto/upgrade.md#migrate-stored-secrets) |
 | `RH_DATABASE_CA_CERT` | `""` | CA/cert bundle pinned under `verify-full`; empty = system trust store |
 | `RH_WORKERS` | `5` | Public API workers. In `embedded` custody, `1` is the single-worker path and `2`-`4` are floored to 5. In `separated` custody, any value from 1 to 255 is valid. |
 | `RH_CUSTODY_MODE` | `embedded` | `embedded` keeps the compatibility worker model. `separated` starts a fixed UDS-only custodian quorum beside the disposable API pool. Container launcher only in this release. |
