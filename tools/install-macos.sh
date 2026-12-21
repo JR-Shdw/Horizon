@@ -6,7 +6,7 @@
 # install.
 #
 # Validated on Apple Silicon: .github/workflows/macos-native.yml runs this
-# end-to-end on GitHub-hosted macos-latest (Homebrew deps -> PostgreSQL -> venv
+# end-to-end on GitHub-hosted macos-15 (Homebrew deps -> PostgreSQL -> venv
 # -> Rust extension -> LaunchAgent -> unseal) and asserts the vault serves and
 # unseals. The standalone agent also has an Intel build. The native installer
 # is currently tested on Apple Silicon only.

@@ -15,7 +15,7 @@
 #
 # Both arches are built on their NATIVE runner (no cross-compilation) so the
 # aws-lc assembly and bindgen step resolve against a matching host SDK:
-#   aarch64-apple-darwin  -> macos-latest (Apple Silicon)
+#   aarch64-apple-darwin  -> macos-15 (Apple Silicon)
 #   x86_64-apple-darwin   -> macos-15-intel     (Intel)
 
 name: agent-macos
@@ -39,7 +39,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15
           - target: x86_64-apple-darwin
             os: macos-15-intel
     steps:

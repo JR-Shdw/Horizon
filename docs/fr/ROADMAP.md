@@ -167,5 +167,5 @@ des premiers utilisateurs.
 | Linux x86-64 | Principal, gardé par la CI | - |
 | Linux aarch64 | Validé sur du matériel Raspberry Pi 4 | Garder la voie matérielle dans la validation de release |
 | FreeBSD / OpenBSD | Suite de tests validée en VM | Garder dans la matrice VM BSD |
-| macOS natif (Apple Silicon) | Gardé par la CI sur `macos-latest` | Garder `macos-native.yml` dans la voie release |
+| macOS natif (Apple Silicon) | Gardé par la CI sur `macos-15` | Garder `macos-native.yml` dans la voie release |
 | macOS natif (Intel) | Non mesuré | Valider l’installation native sur Intel. Le job Intel existant compile l’agent autonome. |

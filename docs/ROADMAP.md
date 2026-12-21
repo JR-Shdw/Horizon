@@ -159,5 +159,5 @@ Placeholder for post-launch priorities -- to be filled from early-adopter feedba
 | x86-64 Linux | Primary, CI-gated | - |
 | aarch64 Linux | Validated on Raspberry Pi 4 hardware | Keep the hardware lane in release validation |
 | FreeBSD / OpenBSD | Test suite validated in VM | Keep in the BSD VM matrix |
-| macOS native (Apple Silicon) | CI-gated on `macos-latest` | Keep `macos-native.yml` in the release lane |
+| macOS native (Apple Silicon) | CI-gated on `macos-15` | Keep `macos-native.yml` in the release lane |
 | macOS native (Intel) | Unmeasured | Validate the native installer on Intel. The existing Intel job builds the standalone agent. |
