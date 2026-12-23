@@ -103,7 +103,7 @@ libc = "0.2"
 # API. NOT independently audited -> gated by NIST ACVP ML-DSA-65 known-answer
 # vectors (the spec anchor; no trusted Python ML-DSA exists for a parity test)
 # and documented as an unaudited PQ impl. cargo audit + deny gate the dep in CI.
-fips204 = "0.5.1"
+fips204 = "0.5.2"
 # ML-KEM (FIPS 203) post-quantum KEM for the PKI engine's KEM certificates
 # (Workstream 2: subject key = ML-KEM, KeyUsage=keyEncipherment, signed by an
 # ed25519/ml-dsa/composite CA). app-level ML-KEM keygen/encaps/decaps is exposed
@@ -161,7 +161,7 @@ pyo3-build-config = "0.29"
 
 [dev-dependencies]
 # NIST ACVP vectors exercise the internal verification hook.
-fips204 = { version = "0.5.1", features = ["acvp-internal"] }
+fips204 = { version = "0.5.2", features = ["acvp-internal"] }
 pyo3 = { version = "0.29", features = ["auto-initialize"] }
 # proptest = property-based testing. Generates randomised inputs and
 # tries to falsify invariants like "encrypt(p, a) then decrypt(...) == p"

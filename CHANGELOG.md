@@ -25,6 +25,11 @@ Upgrade readers and peers before enabling these options.
 
 ### Security
 
+- Update the ML-DSA dependency `fips204` to 0.5.2 for
+  [RUSTSEC-2026-0707](https://rustsec.org/advisories/RUSTSEC-2026-0707.html).
+  Update the Rust test dependency `rustix` to 1.1.6 for
+  [RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486.html).
+
 - Add selectable encryption for static KV values and their data keys. The
   historical profile remains the default. Upgrade all readers before selecting
   a new profile with `RH_SECRET_STORAGE_SUITE`. Administrators can migrate
