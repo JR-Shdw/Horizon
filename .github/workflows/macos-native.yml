@@ -1,20 +1,6 @@
-# Validate the macOS NATIVE path: the PyO3 crypto extension, and the
-# installer that has never run on real Apple hardware.
-#
-# Why here and not Woodpecker: the lab has no Mac. GitHub-hosted macOS
-# runners are the only free native darwin toolchain available, and they are
-# free and unmetered on PUBLIC repositories. They cannot run Docker, which is
-# fine -- this is precisely the no-container path.
-#
-# Companion to agent-macos.yml, which builds the standalone agent binaries.
-# This covers what that one does not: api/rust (the rhorizon_crypto wheel the
-# API imports) and tools/install-macos.sh end to end.
-#
-# The native installer is exercised on Apple Silicon. agent-macos.yml
-# builds the standalone binaries for both Apple Silicon and Intel.
-#
-# No cross-compilation: libsodium and the PyO3 build resolve against the host
-# SDK.
+# Test the native installer on a clean Apple Silicon runner, then build
+# and test the distributable wheel on that same Mac. The installer uses
+# its own virtualenv and installs the native dependencies for both steps.
 
 name: macos-native
 
@@ -32,119 +18,9 @@ permissions:
   contents: read
 
 jobs:
-  # --------------------------------------------------------------------
-  # 1. Build the crypto extension and prove the module actually imports and
-  #    computes. A wheel that builds but cannot load is the failure mode
-  #    that matters here -- the API refuses to start without this module.
-  # --------------------------------------------------------------------
-  crypto-smoke:
-    name: crypto wheel ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Install Rust (stable)
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          rustc --version
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Install libsodium
-        # pynacl and the Rust extension both link against it. Homebrew is
-        # preinstalled on the runners; `|| true` because a formula that is
-        # already present must not fail the job.
-        run: brew install libsodium pkgconf || true
-
-      - name: Cache cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            api/rust/target
-          key: apicargo-${{ matrix.os }}-${{ hashFiles('api/rust/Cargo.lock') }}
-          restore-keys: |
-            apicargo-${{ matrix.os }}-
-
-      - name: Build the rhorizon_crypto wheel
-        working-directory: api/rust
-        run: |
-          python -m pip install --upgrade pip maturin
-          maturin build --release --locked --out dist
-          ls -la dist/
-
-      - name: Install and import it
-        working-directory: api/rust
-        run: |
-          python -m pip install dist/*.whl
-          # Import is the real gate: a cdylib can link on the build host and
-          # still fail to load (missing rpath, wrong arch, absent libsodium).
-          python - <<'PY'
-          import platform
-          import rhorizon_crypto as rc
-          print("machine :", platform.machine())
-          print("module  :", rc.__file__)
-          print("symbols :", len([s for s in dir(rc) if not s.startswith('_')]))
-          PY
-
-      - name: Exercise the primitives
-        working-directory: api/rust
-        run: |
-          # Round-trip rather than smoke: an extension that loads but computes
-          # wrongly on a different arch is worse than one that fails to load.
-          python - <<'PY'
-          import os
-          from rhorizon_crypto import WrapKey
-
-          wrap = WrapKey()
-          parent = wrap.encrypt(os.urandom(32))
-          value = b"macOS storage round-trip"
-          for version in (1, 2, 3, 4):
-              dek, dek_nonce, ciphertext, nonce = wrap.chained_secret_encrypt(
-                  parent, value, b"dek:ci", b"secret:ci", version
-              )
-              clear = wrap.chained_secret_decrypt(
-                  parent, dek, dek_nonce, b"dek:ci", ciphertext, nonce, b"secret:ci"
-              )
-              assert clear == value, f"storage profile {version} failed"
-              print(f"OK storage profile {version}")
-          PY
-
-      - name: Upload the wheel
-        uses: actions/upload-artifact@v5
-        with:
-          name: rhorizon-crypto-${{ matrix.os }}
-          path: api/rust/dist/*.whl
-          if-no-files-found: error
-
-  # --------------------------------------------------------------------
-  # 2. Run tools/install-macos.sh to completion.
-  #
-  #    Its own header calls this path UNVALIDATED on real Apple hardware and
-  #    tells you to keep Docker Desktop as the supported macOS route. This
-  #    job is what would change that, so it is expected to surface real
-  #    breakage rather than pass on the first attempt.
-  #
-  #    --mode user: the only mode the script implements. System mode is
-  #    documented as intent and would need sudo and LaunchDaemons.
-  # --------------------------------------------------------------------
   install-macos:
-    name: install-macos.sh ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15]
+    name: Native installation and crypto wheel (macos-15)
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -214,3 +90,69 @@ jobs:
           echo "--- postgres ---"
           brew services list 2>/dev/null || true
           tail -n 50 "$(brew --prefix)/var/log/postgresql@18.log" 2>/dev/null || true
+
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Build the rhorizon_crypto wheel
+        working-directory: api/rust
+        run: |
+          python -m pip install --upgrade pip maturin
+          maturin build --release --locked --out dist
+          ls -la dist/
+
+      - name: Install and import it
+        working-directory: api/rust
+        run: |
+          python -m pip install dist/*.whl
+          # Import is the real gate: a cdylib can link on the build host and
+          # still fail to load (missing rpath, wrong arch, absent libsodium).
+          python - <<'PY'
+          import platform
+          import rhorizon_crypto as rc
+          print("machine :", platform.machine())
+          print("module  :", rc.__file__)
+          print("symbols :", len([s for s in dir(rc) if not s.startswith('_')]))
+          PY
+
+      - name: Exercise the primitives
+        working-directory: api/rust
+        run: |
+          # Round-trip rather than smoke: an extension that loads but computes
+          # wrongly on a different arch is worse than one that fails to load.
+          python - <<'PY'
+          import os
+          from rhorizon_crypto import MlDsaSigner, WrapKey, verify_ml_dsa
+
+          wrap = WrapKey()
+          parent = wrap.encrypt(os.urandom(32))
+          value = b"macOS storage round-trip"
+          for version in (1, 2, 3, 4):
+              dek, dek_nonce, ciphertext, nonce = wrap.chained_secret_encrypt(
+                  parent, value, b"dek:ci", b"secret:ci", version
+              )
+              clear = wrap.chained_secret_decrypt(
+                  parent, dek, dek_nonce, b"dek:ci", ciphertext, nonce, b"secret:ci"
+              )
+              assert clear == value, f"storage profile {version} failed"
+              print(f"OK storage profile {version}")
+
+          signer = MlDsaSigner.generate()
+          assert verify_ml_dsa(signer.public_key(), value, signer.sign_raw(value))
+          print("OK ML-DSA-65 sign and verify")
+          PY
+
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v5
+        with:
+          name: rhorizon-crypto-macos-15
+          path: api/rust/dist/*.whl
+          if-no-files-found: error
