@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -euo pipefail
+distro=${1:-}
+case "$distro" in debian|arch) ;; *) echo "Usage: $0 arch|debian [output-directory]" >&2; exit 2 ;; esac
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$root"
+out=$(realpath -m "${2:-dist/packages/$distro}")
+mkdir -p "$out"
+runtime=${CONTAINER_RUNTIME:-podman}
+image="localhost/rhorizon-pkg-$distro"
+"$runtime" build -t "$image" -f "packaging/linux/Containerfile.$distro" packaging/linux
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+# Include only package inputs, never the developer environment or private files.
+git ls-files -z -- LICENSE NOTICE pyproject.toml agent/rust api/app api/rust \
+    api/requirements.txt 'api/run*.sh' cli mcp mcp-hub frontend schema.sql \
+    dynamic-engines.ini tools/lib/common.sh > "$temp/inputs"
+find packaging/linux -maxdepth 1 -type f -print0 >> "$temp/inputs"
+tar --mode='u+rwX,go+rX,go-w' --null --files-from="$temp/inputs" --transform='s,^,horizon/,' -czf "$temp/horizon.tar.gz"
+"$runtime" run --rm -i -v "$out:/out" "$image" bash -ec '
+    mkdir -p /work
+    cat > /work/horizon.tar.gz
+    tar -xzOf /work/horizon.tar.gz horizon/packaging/linux/assemble.sh | bash -s -- "$1"
+' -- "$distro" < "$temp/horizon.tar.gz"

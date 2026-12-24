@@ -1,0 +1,6 @@
+FROM docker.io/library/archlinux:base-devel
+RUN pacman -Syu --noconfirm --needed rust cmake python python-pip \
+    cyrus-sasl libldap libev libsodium openssl git ca-certificates && pacman -Scc --noconfirm
+RUN python -m venv /opt/build && /opt/build/bin/pip install 'maturin>=1.7,<2' hatchling
+ENV PATH="/opt/build/bin:${PATH}"
+RUN useradd --create-home builder

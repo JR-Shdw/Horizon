@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -euo pipefail
+distro=${1:-}
+case "$distro" in
+    debian) image=docker.io/library/debian:trixie-slim ;;
+    arch) image=docker.io/library/archlinux:base ;;
+    *) echo "Usage: $0 arch|debian [package-directory]" >&2; exit 2 ;;
+esac
+repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+packages=$(realpath "${2:-$repo/dist/packages/$distro}")
+runtime=${CONTAINER_RUNTIME:-podman}
+db=$("$runtime" run -d --rm -e POSTGRES_HOST_AUTH_METHOD=trust \
+    -e POSTGRES_DB=rhorizon docker.io/library/postgres:18-trixie -c listen_addresses=127.0.0.1)
+trap '"$runtime" stop "$db" >/dev/null' EXIT
+"$runtime" run --rm --network "container:$db" -v "$packages:/packages:ro" \
+    -v "$repo/packaging/linux/smoke.sh:/smoke.sh:ro" "$image" bash /smoke.sh "$distro"

@@ -1,0 +1,39 @@
+[Unit]
+Description=Resurgamus Horizon vault
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=rhorizon
+StateDirectory=rhorizon
+LogsDirectory=rhorizon
+RuntimeDirectory=rhorizon
+StateDirectoryMode=0700
+LogsDirectoryMode=0700
+RuntimeDirectoryMode=0700
+WorkingDirectory=/usr/lib/rhorizon-server
+Environment=RH_UVICORN_HOST=127.0.0.1
+Environment=RH_UVICORN_PORT=8201
+Environment=RH_WORKERS=5
+Environment=RHORIZON_SCHEMA_PATH=/usr/share/rhorizon-server/schema.sql
+Environment=RH_DYNAMIC_MODULES_FILE=/etc/rhorizon/dynamic-engines.ini
+Environment=PATH=/usr/lib/rhorizon-server/bin:/usr/bin:/bin
+Environment=PROMETHEUS_MULTIPROC_DIR=/run/rhorizon/metrics
+EnvironmentFile=/etc/rhorizon/server.env
+ExecStartPre=/bin/sh -ec 'test -n "$$RH_DATABASE_URL" || { echo "Configure RH_DATABASE_URL in /etc/rhorizon/server.env" >&2; exit 1; }'
+ExecStart=/usr/lib/rhorizon-server/run-api.sh
+Restart=on-failure
+UMask=0077
+LimitCORE=0
+LimitMEMLOCK=infinity
+AmbientCapabilities=CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_IPC_LOCK
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

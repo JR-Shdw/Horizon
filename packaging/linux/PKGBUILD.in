@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+pkgbase=rhorizon
+pkgname=(rhorizon-client rhorizon-mcp rhorizon-agent rhorizon-server)
+pkgver=@VERSION@
+pkgrel=1
+arch=(x86_64)
+url='https://github.com/JR-Shdw/Horizon'
+license=(AGPL-3.0-or-later)
+makedepends=(rust cmake python python-pip libsodium libldap cyrus-sasl libev openssl)
+source=('horizon.tar.gz')
+sha256sums=('@SHA256@')
+options=(!debug !strip !lto)
+
+build() {
+    cd "$srcdir/horizon"
+    bash packaging/linux/stage.sh "$srcdir/payload"
+}
+
+package_rhorizon-client() {
+    pkgdesc='Resurgamus Horizon command-line client'
+    depends=('python>=@PY_MINOR@' 'python<@PY_NEXT@' glibc openssl gcc-libs)
+    cp -a "$srcdir/payload/client/." "$pkgdir/"
+}
+
+package_rhorizon-mcp() {
+    pkgdesc='Resurgamus Horizon MCP stdio server and federation hub'
+    arch=(any)
+    depends=('python>=3.12')
+    optdepends=('rhorizon-agent: local gateway for the hub')
+    cp -a "$srcdir/payload/mcp/." "$pkgdir/"
+}
+
+package_rhorizon-agent() {
+    pkgdesc='Resurgamus Horizon native Rust agents and MCP gateway'
+    depends=(glibc gcc-libs ca-certificates)
+    cp -a "$srcdir/payload/agent/." "$pkgdir/"
+}
+
+package_rhorizon-server() {
+    pkgdesc='Resurgamus Horizon vault API, custody service and web interface'
+    depends=('python>=@PY_MINOR@' 'python<@PY_NEXT@' glibc gcc-libs libldap libsodium libev openssl ca-certificates systemd-libs)
+    optdepends=('postgresql: local database' 'nginx: TLS frontend and web UI')
+    backup=(etc/rhorizon/server.env etc/rhorizon/dynamic-engines.ini)
+    cp -a "$srcdir/payload/server/." "$pkgdir/"
+}

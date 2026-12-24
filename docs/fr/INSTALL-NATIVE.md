@@ -7,6 +7,8 @@ Self-hosted secrets vault
 
 # Installation native (sans Docker)
 
+Sur Debian 13 et Arch Linux x86-64, le client, MCP, les agents et le serveur peuvent aussi être installés séparément. [Installer les paquets Horizon](PAQUETS-LINUX.md)
+
 > Statut par OS
 >
 > | OS | Statut | Note |
